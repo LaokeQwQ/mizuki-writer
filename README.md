@@ -102,8 +102,8 @@ Mizuki 本身是一个偏静态站点的博客主题，而内容往往分散在�
 
 ### 后端
 
-- Node.js
-- Express
+- Node.js 20+
+- Express 5
 - PostgreSQL
 - JWT
 - bcryptjs
@@ -173,8 +173,16 @@ Mizuki 本身是一个偏静态站点的博客主题，而内容往往分散在�
 ```text
 mizuki-writer/
 ├─ lib/
+│  ├─ auth.js
 │  ├─ db.js
-│  └─ logger.js
+│  ├─ env.js
+│  ├─ fetch.js
+│  ├─ frontmatter.js
+│  ├─ http.js
+│  ├─ logger.js
+│  ├─ markdown.js
+│  ├─ safe-literal.js
+│  └─ twikoo.js
 ├─ public/
 │  ├─ css/
 │  ├─ fonts/
@@ -187,6 +195,7 @@ mizuki-writer/
 │  ├─ pages.js
 │  ├─ posts.js
 │  └─ settings.js
+├─ test/
 ├─ .env.example
 ├─ package.json
 ├─ package-lock.json

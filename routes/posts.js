@@ -1,7 +1,7 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
-import matter from 'gray-matter';
+import { parseFrontmatter, stringifyFrontmatter } from '../lib/frontmatter.js';
 import { logAction } from '../lib/logger.js';
 import { authMiddleware, requireRole } from '../lib/auth.js';
 import { getClientIp, sendInternalError } from '../lib/http.js';
@@ -53,6 +53,11 @@ function generateSlug(title) {
         .replace(/-+/g, '-')
         .replace(/^-|-$/g, '')
         || `post-${Date.now()}`;
+}
+
+// Express 5 wildcard params ('/*slug') are arrays of decoded path segments.
+function slugFromParams(value) {
+    return Array.isArray(value) ? value.join('/') : value;
 }
 
 // 防止路径遍历攻击
@@ -246,7 +251,7 @@ router.get('/', (req, res) => {
             const stats = fs.statSync(fullPath);
             if (stats.size > MAX_POST_FILE_BYTES) throw new Error('文章文件过大');
             const content = fs.readFileSync(fullPath, 'utf-8');
-            const { data } = matter(content);
+            const { data } = parseFrontmatter(content);
             const slug = relPath.replace(/\.(md|mdx)$/, '');
             return {
                 slug,
@@ -289,7 +294,7 @@ router.get('/meta/tags-categories', (req, res) => {
                 return res.status(413).json({ error: '文章文件过大' });
             }
             const raw = fs.readFileSync(fullPath, 'utf-8');
-            const { data } = matter(raw);
+            const { data } = parseFrontmatter(raw);
             if (Array.isArray(data.tags)) {
                 data.tags.forEach((tag) => {
                     if (typeof tag === 'string' && tag.length <= 500) tagsSet.add(tag);
@@ -308,10 +313,10 @@ router.get('/meta/tags-categories', (req, res) => {
 });
 
 // 获取单篇文章
-router.get('/:slug(*)', (req, res) => {
+router.get('/*slug', (req, res) => {
     try {
         const postsDir = getPostsDir();
-        const slug = sanitizeSlug(req.params.slug);
+        const slug = sanitizeSlug(slugFromParams(req.params.slug));
         if (!slug) return res.status(400).json({ error: 'slug 格式无效' });
 
         const filePath = findPostFilePath(postsDir, slug);
@@ -322,7 +327,7 @@ router.get('/:slug(*)', (req, res) => {
         const stats = fs.statSync(filePath);
         if (stats.size > MAX_POST_FILE_BYTES) return res.status(413).json({ error: '文章文件过大' });
         const raw = fs.readFileSync(filePath, 'utf-8');
-        const { data, content } = matter(raw);
+        const { data, content } = parseFrontmatter(raw);
 
         res.json({
             slug,
@@ -382,7 +387,7 @@ router.post('/', async (req, res) => {
             comment: frontmatter.comment ?? true,
         }, slug);
 
-        const fileContent = matter.stringify(content, fm);
+        const fileContent = stringifyFrontmatter(content, fm);
         try {
             fs.writeFileSync(filePath, fileContent, { encoding: 'utf-8', flag: 'wx' });
         } catch (error) {
@@ -403,10 +408,10 @@ router.post('/', async (req, res) => {
 });
 
 // 更新文章
-router.put('/:slug(*)', async (req, res) => {
+router.put('/*slug', async (req, res) => {
     try {
         const postsDir = getPostsDir();
-        const slug = sanitizeSlug(req.params.slug);
+        const slug = sanitizeSlug(slugFromParams(req.params.slug));
         if (!slug) return res.status(400).json({ error: 'slug 格式无效' });
         const { frontmatter, content } = req.body || {};
         const incomingFm = ensureFrontmatterObject(frontmatter);
@@ -419,10 +424,10 @@ router.put('/:slug(*)', async (req, res) => {
         if (fs.statSync(filePath).size > MAX_POST_FILE_BYTES) {
             return res.status(413).json({ error: '文章文件过大' });
         }
-        const existing = matter(fs.readFileSync(filePath, 'utf-8'));
+        const existing = parseFrontmatter(fs.readFileSync(filePath, 'utf-8'));
         const postContent = content === undefined ? existing.content : ensurePostContent(content);
         const normalizedFm = validatePostFrontmatter({ ...existing.data, ...incomingFm }, slug);
-        const fileContent = matter.stringify(postContent, normalizedFm);
+        const fileContent = stringifyFrontmatter(postContent, normalizedFm);
         writeFileAtomically(filePath, fileContent);
 
         const ip = getClientIp(req);
@@ -438,10 +443,10 @@ router.put('/:slug(*)', async (req, res) => {
 });
 
 // 删除文章
-router.delete('/:slug(*)', async (req, res) => {
+router.delete('/*slug', async (req, res) => {
     try {
         const postsDir = getPostsDir();
-        const slug = sanitizeSlug(req.params.slug);
+        const slug = sanitizeSlug(slugFromParams(req.params.slug));
         if (!slug) return res.status(400).json({ error: 'slug 格式无效' });
 
         const filePath = findPostFilePath(postsDir, slug);
@@ -493,8 +498,10 @@ router.post('/batch-delete', async (req, res) => {
             }
         }
 
-        const ip = getClientIp(req);
-        await logAction('批量删除文章', `已删除 ${deleted.length} 篇: ${deleted.join(', ')}`, req.user.username, ip);
+        if (deleted.length > 0) {
+            const ip = getClientIp(req);
+            await logAction('批量删除文章', `已删除 ${deleted.length} 篇: ${deleted.join(', ')}`, req.user.username, ip);
+        }
 
         res.json({ success: true, deleted, errors });
     } catch (err) {

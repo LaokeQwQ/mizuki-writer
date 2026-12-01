@@ -1,6 +1,6 @@
 import express from 'express';
-import fetch from 'node-fetch';
 import { authMiddleware, requireRole } from '../lib/auth.js';
+import { fetchJsonWithTimeout } from '../lib/fetch.js';
 import { parsePage, parsePageSize } from '../lib/http.js';
 import { deriveTwikooAdminToken, getTwikooResponseError, toTwikooPage } from '../lib/twikoo.js';
 
@@ -32,25 +32,17 @@ async function twikooApi(event, data = {}) {
         throw new Error('TWIKOO_URL 必须使用 HTTPS');
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10_000);
-    let response;
+    let result;
     try {
-        response = await fetch(parsedUrl, {
+        result = await fetchJsonWithTimeout(parsedUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ event, ...data }),
-            signal: controller.signal,
-        });
-    } finally {
-        clearTimeout(timeout);
+        }, 10_000);
+    } catch (error) {
+        throw new Error(`Twikoo API error: ${error.message}`, { cause: error });
     }
 
-    if (!response.ok) {
-        throw new Error(`Twikoo API error: ${response.status}`);
-    }
-
-    const result = await response.json();
     if (!result || typeof result !== 'object') throw new Error('Twikoo API 响应无效');
     return result;
 }
@@ -83,7 +75,7 @@ router.get('/', async (req, res) => {
 
         const params = {
             accessToken,
-            per: parseInt(pageSize),
+            per: pageSize,
             page: toTwikooPage(page),
         };
 

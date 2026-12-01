@@ -21,6 +21,23 @@ let managedPagesDirty = false;
 let managedPageRequestId = 0;
 
 // ─── API Helper ────────────────────────
+async function readJsonResponse(res) {
+    const text = await res.text();
+    if (!text) return {};
+    try {
+        return JSON.parse(text);
+    } catch {
+        // e.g. an HTML error page from a reverse proxy
+        throw new Error(res.ok ? '服务器响应格式无效' : `请求失败 (HTTP ${res.status})`);
+    }
+}
+
+function handleUnauthorized() {
+    resetSession();
+    showAuth();
+    throw new Error('未授权');
+}
+
 async function api(endpoint, options = {}) {
     const headers = { 'Content-Type': 'application/json', ...options.headers };
     if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -30,15 +47,10 @@ async function api(endpoint, options = {}) {
         headers,
     });
 
-    if (res.status === 401) {
-        token = null;
-        localStorage.removeItem('mizuki_token');
-        showAuth();
-        throw new Error('未授权');
-    }
+    if (res.status === 401) handleUnauthorized();
 
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || '请求失败');
+    const data = await readJsonResponse(res);
+    if (!res.ok) throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
     return data;
 }
 
@@ -116,8 +128,49 @@ function showAuth(mode = 'login') {
 function showApp() {
     document.getElementById('auth-screen').classList.add('hidden');
     document.getElementById('app').classList.remove('hidden');
+    applyRoleVisibility();
+    // navigateToHash() → switchPage() already loads the dashboard when it is the
+    // current route; calling loadDashboard() here as well fired every request twice.
     navigateToHash();
-    loadDashboard();
+}
+
+// Settings (user management / logs) are admin-only on the server.
+function applyRoleVisibility() {
+    const isAdmin = !userProfile?.role || userProfile.role === 'admin';
+    document.querySelectorAll('.nav-item[data-route="settings"]').forEach((item) => {
+        item.classList.toggle('hidden', !isAdmin);
+    });
+}
+
+function storeSession(data) {
+    token = data.token;
+    localStorage.setItem('mizuki_token', token);
+    userProfile = {
+        username: data.username,
+        nickname: data.nickname,
+        avatar: data.avatar || '',
+        role: data.role,
+    };
+}
+
+// Clear everything tied to the signed-in account.
+function resetSession() {
+    token = null;
+    localStorage.removeItem('mizuki_token');
+    userProfile = null;
+    postsCache = [];
+    metaCache = { tags: [], categories: [] };
+    selectedPosts.clear();
+    settingsLoaded = { users: false, loginHistory: false, logs: false };
+    managedPagesMeta = [];
+    currentManagedPage = null;
+    managedCollectionItems = [];
+    currentManagedCollectionIndex = -1;
+    managedPagesDirty = false;
+    if (buildPollInterval) {
+        clearInterval(buildPollInterval);
+        buildPollInterval = null;
+    }
 }
 
 function showAuthError(msg) {
@@ -144,8 +197,8 @@ document.getElementById('setup-form').addEventListener('submit', async (e) => {
             method: 'POST',
             body: JSON.stringify({ token: setupToken, username, password }),
         });
-        token = data.token;
-        localStorage.setItem('mizuki_token', token);
+        resetSession();
+        storeSession(data);
         showApp();
         showToast('设置完成，欢迎使用！', 'success');
     } catch (err) {
@@ -163,12 +216,8 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
             method: 'POST',
             body: JSON.stringify({ username, password }),
         });
-        token = data.token;
-        localStorage.setItem('mizuki_token', token);
-        // 缓存用户信息
-        if (data.nickname || data.avatar) {
-            userProfile = { nickname: data.nickname, avatar: data.avatar };
-        }
+        resetSession();
+        storeSession(data);
         showApp();
         showToast('登录成功 👋', 'success');
     } catch (err) {
@@ -177,20 +226,15 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
 });
 
 // Logout
-document.getElementById('btn-logout').addEventListener('click', () => {
-    token = null;
-    localStorage.removeItem('mizuki_token');
-    userProfile = null;
+async function logout(showMessage) {
+    if (!(await confirmDiscardManagedChanges())) return;
+    resetSession();
     showAuth('login');
-    showToast('已退出登录');
-});
+    if (showMessage) showToast('已退出登录');
+}
 
-document.getElementById('btn-mobile-logout').addEventListener('click', () => {
-    token = null;
-    localStorage.removeItem('mizuki_token');
-    userProfile = null;
-    showAuth('login');
-});
+document.getElementById('btn-logout').addEventListener('click', () => logout(true));
+document.getElementById('btn-mobile-logout').addEventListener('click', () => logout(false));
 
 // ─── Routing ───────────────────────────
 function navigateToHash() {
@@ -326,10 +370,11 @@ async function loadHitokoto() {
 async function loadDashboard() {
     try {
         // 加载用户信息
-        if (!userProfile) {
+        if (!userProfile?.role) {
             try {
                 userProfile = await api('/auth/profile');
             } catch { userProfile = { nickname: '管理员', avatar: '' }; }
+            applyRoleVisibility();
         }
 
         // 更新欢迎区域
@@ -1503,9 +1548,19 @@ window.addEventListener('beforeunload', (event) => {
 
 // ─── Settings ──────────────────────────
 let settingsLoaded = { users: false, loginHistory: false, logs: false };
+let settingsTabsBound = false;
 
 function loadSettings() {
-    // Tab 切换
+    bindSettingsTabs();
+    // 默认加载用户列表
+    loadUsers();
+}
+
+// Bind tab handlers once; loadSettings() runs on every visit to #/settings and
+// previously stacked another listener per visit (N duplicate requests per click).
+function bindSettingsTabs() {
+    if (settingsTabsBound) return;
+    settingsTabsBound = true;
     document.querySelectorAll('.settings-tab').forEach(tab => {
         tab.addEventListener('click', () => {
             document.querySelectorAll('.settings-tab').forEach(t => t.classList.remove('active'));
@@ -1521,9 +1576,6 @@ function loadSettings() {
             if (tabName === 'avatar') loadAvatarPreview();
         });
     });
-
-    // 默认加载用户列表
-    loadUsers();
 }
 
 async function loadUsers() {
@@ -1544,7 +1596,7 @@ async function loadUsers() {
                     <span class="user-card-name">${escapeHtml(u.nickname || u.username)}</span>
                     <span class="user-card-username">@${escapeHtml(u.username)}</span>
                 </div>
-                <span class="user-card-role">${escapeHtml(u.role)}</span>
+                <span class="user-card-role">${escapeHtml(u.role === 'editor' ? '编辑' : u.role === 'admin' ? '管理员' : u.role)}</span>
                 <span class="user-card-date">${formatDateTime(u.created_at)}</span>
                 <button class="icon-btn btn-danger" title="删除" data-user-delete="${escapeAttr(u.username)}">
                     <span class="material-symbols-rounded">delete</span>
@@ -1576,11 +1628,12 @@ document.getElementById('add-user-form').addEventListener('submit', async (e) =>
     const username = document.getElementById('new-username').value.trim();
     const nickname = document.getElementById('new-nickname').value.trim();
     const password = document.getElementById('new-password').value;
+    const role = document.getElementById('new-role')?.value || 'admin';
 
     try {
         await api('/settings/users', {
             method: 'POST',
-            body: JSON.stringify({ username, nickname, password }),
+            body: JSON.stringify({ username, nickname, password, role }),
         });
         showToast('用户已添加', 'success');
         document.getElementById('add-user-form').reset();
@@ -1740,8 +1793,9 @@ document.getElementById('btn-upload-avatar').addEventListener('click', async () 
             headers: { 'Authorization': `Bearer ${token}` },
             body: formData,
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error);
+        if (res.status === 401) handleUnauthorized();
+        const data = await readJsonResponse(res);
+        if (!res.ok) throw new Error(data.error || `上传失败 (HTTP ${res.status})`);
 
         userProfile.avatar = data.avatar;
         document.getElementById('btn-upload-avatar').classList.add('hidden');

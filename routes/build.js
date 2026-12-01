@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { logAction } from '../lib/logger.js';
 import { authMiddleware, requireRole } from '../lib/auth.js';
+import { fetchJsonWithTimeout } from '../lib/fetch.js';
 import { getClientIp, sendInternalError } from '../lib/http.js';
 
 const router = express.Router();
@@ -63,25 +64,19 @@ async function dogeCloudApi(apiPath, data = {}) {
         .update(Buffer.from(signStr, 'utf8'))
         .digest('hex');
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15_000);
-    let response;
+    let result;
     try {
-        response = await fetch('https://api.dogecloud.com' + apiPath, {
+        result = await fetchJsonWithTimeout('https://api.dogecloud.com' + apiPath, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
                 Authorization: 'TOKEN ' + accessKey + ':' + sign,
             },
             body: bodyStr,
-            signal: controller.signal,
-        });
-    } finally {
-        clearTimeout(timeout);
+        }, 15_000);
+    } catch (error) {
+        throw new Error(`多吉云 API 请求失败: ${error.message}`, { cause: error });
     }
-
-    if (!response.ok) throw new Error(`多吉云 API HTTP 错误: ${response.status}`);
-    const result = await response.json();
     if (!result || typeof result !== 'object') throw new Error('多吉云 API 响应无效');
     if (result.code !== 200) {
         throw new Error(`多吉云 API 错误: ${result.msg || result.err_code || '未知错误'}`);
@@ -214,13 +209,12 @@ router.post('/', async (req, res) => {
         return res.status(500).json({ error: '无法启动构建进程' });
     }
 
-    build.stdout.on('data', (data) => {
-        appendBuildLog(data.toString());
-    });
-
-    build.stderr.on('data', (data) => {
-        appendBuildLog(data.toString());
-    });
+    // setEncoding uses a streaming decoder, so multi-byte UTF-8 characters split
+    // across chunks (common with CJK build output) are not turned into U+FFFD.
+    build.stdout.setEncoding('utf8');
+    build.stderr.setEncoding('utf8');
+    build.stdout.on('data', appendBuildLog);
+    build.stderr.on('data', appendBuildLog);
 
     let completed = false;
     let forceKillTimer = null;
@@ -315,6 +309,7 @@ async function triggerCdnRefresh(username = 'system', ip = '') {
 
         await logAction('CDN 刷新', `已提交 ${allUrls.length} 个 URL`, username, ip);
     } catch (err) {
+        console.error('CDN 刷新失败:', err);
         buildState.cdnRefreshing = false;
         buildState.cdnResult = 'failed';
         buildState.cdnLog += '\n❌ CDN 刷新失败，请检查服务端日志';

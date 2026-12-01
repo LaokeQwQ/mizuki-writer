@@ -1,12 +1,14 @@
+// Must be the first import so every module below sees the .env values.
+import './lib/env.js';
+
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 
-import { initDatabase } from './lib/db.js';
+import pool, { initDatabase } from './lib/db.js';
 import authRoutes, { ensureSetupToken } from './routes/auth.js';
 import postsRoutes from './routes/posts.js';
 import commentsRoutes from './routes/comments.js';
@@ -14,13 +16,12 @@ import buildRoutes from './routes/build.js';
 import pagesRoutes from './routes/pages.js';
 import settingsRoutes from './routes/settings.js';
 
-dotenv.config();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const parsedPort = Number.parseInt(process.env.PORT ?? '', 10);
+const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort < 65536 ? parsedPort : 3001;
 const HOST = process.env.HOST || '127.0.0.1';
 
 app.disable('x-powered-by');
@@ -90,15 +91,13 @@ app.use('/api', (req, res) => {
 });
 
 // SPA fallback — 所有非 API 路由返回 index.html
-app.get('*', (req, res) => {
-  if (!req.path.startsWith('/api/')) {
-    res.sendFile(path.join(__dirname, 'public', 'index.html'));
-  }
+// Express 5 (path-to-regexp v8) requires named wildcards; '/{*splat}' also matches '/'.
+app.get('/{*splat}', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
 // 错误处理
 app.use((err, req, res, next) => {
-  console.error('Server error:', err);
   if (res.headersSent) return next(err);
   if (err?.type === 'entity.parse.failed') {
     return res.status(400).json({ error: '请求 JSON 格式无效' });
@@ -112,19 +111,31 @@ app.use((err, req, res, next) => {
   if (err?.name === 'MulterError') {
     return res.status(400).json({ error: '上传文件无效' });
   }
-  if (err?.message === '只支持 jpg/png/gif/webp 格式') {
+  if (err?.code === 'INVALID_AVATAR_TYPE') {
     return res.status(400).json({ error: err.message });
   }
+  // Other 4xx errors raised by body-parser / static middleware are client errors.
+  const status = Number.isInteger(err?.status) ? err.status : Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+  if (status >= 400 && status < 500) {
+    return res.status(status).json({ error: '请求无效' });
+  }
+  console.error('Server error:', err);
   return res.status(500).json({ error: '服务器内部错误' });
 });
 
 // 启动
+let server = null;
+
 async function start() {
   try {
     await initDatabase();
     await ensureSetupToken();
 
-    app.listen(PORT, HOST, () => {
+    server = app.listen(PORT, HOST, (error) => {
+      if (error) {
+        console.error('❌ 启动失败:', error.message);
+        process.exit(1);
+      }
       console.log(`\n🌸 Mizuki Admin Dashboard`);
       console.log(`   http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
       console.log(`   Blog dir: ${process.env.BLOG_DIR || '(not configured)'}\n`);
@@ -134,5 +145,30 @@ async function start() {
     process.exit(1);
   }
 }
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n收到 ${signal}，正在关闭服务…`);
+  const forceExit = setTimeout(() => process.exit(1), 10_000);
+  forceExit.unref();
+  const closeServer = server
+    ? new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeIdleConnections?.();
+    })
+    : Promise.resolve();
+  closeServer
+    .then(() => pool.end())
+    .then(() => process.exit(0))
+    .catch((error) => {
+      console.error('关闭服务失败:', error);
+      process.exit(1);
+    });
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 start();

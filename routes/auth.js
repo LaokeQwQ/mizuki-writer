@@ -17,10 +17,19 @@ const WINDOW_MS = 15 * 60 * 1000; // 15 min
 const MAX_TRACKED_IPS = 10_000;
 const MAX_SETUP_ATTEMPTS = 10;
 
+const BCRYPT_COST = 12;
+
 function isValidPassword(password) {
     return typeof password === 'string'
         && password.length >= 6
         && Buffer.byteLength(password, 'utf8') <= 72;
+}
+
+// Hash used to equalize login timing for unknown users (same cost as real hashes).
+let dummyHashPromise = null;
+function getDummyHash() {
+    dummyHashPromise ??= bcrypt.hash(crypto.randomBytes(32).toString('hex'), BCRYPT_COST);
+    return dummyHashPromise;
 }
 
 function pruneRateLimit(now = Date.now()) {
@@ -192,7 +201,7 @@ router.post('/setup', async (req, res) => {
                 return res.status(403).json({ error: '安全令牌无效，请查看服务器日志获取令牌' });
             }
 
-            const hash = await bcrypt.hash(password, 12);
+            const hash = await bcrypt.hash(password, BCRYPT_COST);
             await client.query(
                 'INSERT INTO users (username, nickname, password_hash, role) VALUES ($1, $2, $3, $4)',
                 [uname, uname, hash, 'admin']
@@ -218,7 +227,7 @@ router.post('/setup', async (req, res) => {
             { expiresIn: '7d' }
         );
 
-        res.json({ success: true, token: jwtToken, nickname: uname });
+        res.json({ success: true, token: jwtToken, username: uname, nickname: uname, avatar: '', role: 'admin' });
     } catch (err) {
         if (err?.code === '23505') {
             return res.status(409).json({ error: '管理员账户已被创建，请重新登录' });
@@ -256,21 +265,13 @@ router.post('/login', async (req, res) => {
             [username]
         );
 
-        if (rows.length === 0) {
-            recordAttempt(ip);
-            await logLogin(username, ip, ua, false);
-            return res.status(401).json({ error: '用户名或密码错误' });
-        }
-
         const user = rows[0];
-        if (!VALID_ROLES.has(user.role)) {
-            recordAttempt(ip);
-            await logLogin(username, ip, ua, false);
-            return res.status(401).json({ error: '用户名或密码错误' });
-        }
-        const valid = await bcrypt.compare(password, user.password_hash);
+        const accountUsable = Boolean(user) && VALID_ROLES.has(user.role);
+        // Always run one bcrypt comparison so response time does not reveal
+        // whether the username exists.
+        const valid = await bcrypt.compare(password, accountUsable ? user.password_hash : await getDummyHash());
 
-        if (!valid) {
+        if (!accountUsable || !valid) {
             recordAttempt(ip);
             await logLogin(username, ip, ua, false);
             return res.status(401).json({ error: '用户名或密码错误' });
@@ -289,8 +290,10 @@ router.post('/login', async (req, res) => {
         res.json({
             success: true,
             token: jwtToken,
+            username: user.username,
             nickname: user.nickname || user.username,
             avatar: user.avatar || '',
+            role: user.role,
         });
     } catch (err) {
         sendInternalError(res, err, '用户登录失败');

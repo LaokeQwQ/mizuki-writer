@@ -8,6 +8,15 @@ const COMMENTS_PAGE_SIZE = 30;
 let commentsCurrentPage = 0;
 let commentsTotal = 0;
 
+// Twikoo stores comment bodies as (server-sanitized) HTML. Showing the escaped
+// markup displayed raw tags like "<p>"; instead extract the text content.
+// Documents created by DOMParser are inert: no scripts run, no resources load.
+function commentPlainText(html) {
+    if (!html) return '';
+    const doc = new DOMParser().parseFromString(String(html), 'text/html');
+    return (doc.body.textContent || '').trim();
+}
+
 function commentDomId(id) {
     return encodeURIComponent(String(id));
 }
@@ -117,7 +126,7 @@ function renderComment(comment) {
     const nick = comment.nick || '匿名';
     const avatar = nick.charAt(0).toUpperCase();
     const time = comment.created ? new Date(comment.created).toLocaleString('zh-CN') : '';
-    const content = comment.comment || '';
+    const content = commentPlainText(comment.comment);
     const url = comment.url || '';
     const isSpam = comment.isSpam;
     const id = String(comment._id || comment.id || '');

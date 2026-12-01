@@ -4,6 +4,7 @@ import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import crypto from 'crypto';
 import pool from '../lib/db.js';
 import { getLogs, getLoginHistory, logAction } from '../lib/logger.js';
 import { authMiddleware, requireRole, VALID_ROLES } from '../lib/auth.js';
@@ -29,12 +30,19 @@ if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
+const AVATAR_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+
+function avatarBaseName(username) {
+    return username.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+// Uploads land under a unique temporary name and are only renamed over the
+// user's avatar after validation, so a rejected upload never destroys the
+// current avatar.
 const storage = multer.diskStorage({
     destination: (req, file, cb) => cb(null, uploadsDir),
     filename: (req, file, cb) => {
-        const safeName = req.user.username.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const ext = path.extname(file.originalname).toLowerCase();
-        cb(null, `${safeName}${ext}`);
+        cb(null, `.upload-${crypto.randomUUID()}.tmp`);
     },
 });
 
@@ -47,10 +55,39 @@ const upload = multer({
         if (allowed.test(path.extname(file.originalname)) && allowedMimeTypes.has(file.mimetype)) {
             cb(null, true);
         } else {
-            cb(new Error('只支持 jpg/png/gif/webp 格式'));
+            const error = new Error('只支持 jpg/png/gif/webp 格式');
+            error.code = 'INVALID_AVATAR_TYPE';
+            cb(error);
         }
     },
 });
+
+const AVATAR_EXTENSIONS_BY_TYPE = {
+    jpeg: ['.jpg', '.jpeg'],
+    png: ['.png'],
+    gif: ['.gif'],
+    webp: ['.webp'],
+};
+
+function readFileHeader(filePath, length) {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+        const buffer = Buffer.alloc(length);
+        const bytesRead = fs.readSync(fd, buffer, 0, length, 0);
+        return buffer.subarray(0, bytesRead);
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+export function detectImageType(header) {
+    if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return 'jpeg';
+    if (header.length >= 8 && header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'png';
+    const gifSignature = header.subarray(0, 6).toString('ascii');
+    if (gifSignature === 'GIF87a' || gifSignature === 'GIF89a') return 'gif';
+    if (header.length >= 12 && header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp';
+    return null;
+}
 
 function removeUploadedFile(filePath) {
     if (!filePath) return;
@@ -163,17 +200,26 @@ router.post('/avatar', upload.single('avatar'), async (req, res) => {
             return res.status(400).json({ error: '请选择头像文件' });
         }
 
-        const header = fs.readFileSync(req.file.path).subarray(0, 12);
-        const isJpeg = header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
-        const isPng = header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-        const isGif = header.subarray(0, 6).toString('ascii') === 'GIF87a' || header.subarray(0, 6).toString('ascii') === 'GIF89a';
-        const isWebp = header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WEBP';
-        if (!isJpeg && !isPng && !isGif && !isWebp) {
+        const detectedType = detectImageType(readFileHeader(req.file.path, 12));
+        const ext = path.extname(req.file.originalname).toLowerCase();
+        if (!detectedType || !AVATAR_EXTENSIONS_BY_TYPE[detectedType].includes(ext)) {
             removeUploadedFile(req.file.path);
             return res.status(400).json({ error: '头像文件内容无效' });
         }
-        const avatarUrl = `/uploads/avatars/${req.file.filename}`;
+
+        const baseName = avatarBaseName(req.user.username);
+        const finalName = `${baseName}${ext}`;
+        fs.renameSync(req.file.path, path.join(uploadsDir, finalName));
+
+        // The file name is stable per user, so add a version to bypass browser caches.
+        const avatarUrl = `/uploads/avatars/${finalName}?v=${Date.now()}`;
         await pool.query('UPDATE users SET avatar = $1 WHERE username = $2', [avatarUrl, req.user.username]);
+
+        // Remove a previous avatar saved under a different extension so stale
+        // files do not accumulate (e.g. admin.png after uploading admin.jpg).
+        for (const candidateExt of AVATAR_EXTENSIONS) {
+            if (candidateExt !== ext) removeUploadedFile(path.join(uploadsDir, `${baseName}${candidateExt}`));
+        }
         res.json({ success: true, avatar: avatarUrl });
     } catch (err) {
         removeUploadedFile(req.file?.path);

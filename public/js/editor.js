@@ -23,6 +23,22 @@ const emojiData = {
     '食物': ['🍎', '🍊', '🍋', '🍌', '🍉', '🍇', '🍓', '🫐', '🍒', '🍑', '🥝', '🍕', '🍔', '🍟', '🌮', '🍜', '🍣', '🍱', '🍙', '🍘', '🍰', '🧁', '🍩', '🍪', '🍫', '☕', '🍵', '🧋', '🥤', '🍺'],
 };
 
+// YYYY-MM-DD in the user's local timezone. toISOString() is UTC, so before
+// 08:00 in UTC+8 the "today" default used to be yesterday.
+function localDateString(date = new Date()) {
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+// Programmatic edits (toolbar, emoji, replace, auto-pair…) do not fire 'input',
+// so the live preview used to go stale until the next keystroke.
+function onEditorContentChanged() {
+    updateStatusBar();
+    if (!previewVisible) return;
+    clearTimeout(previewDebounce);
+    previewDebounce = setTimeout(updatePreview, 500);
+}
+
 // ─── Init Editor ───────────────────────
 window.initEditor = async function (slug = null) {
     const requestId = ++editorLoadRequest;
@@ -41,7 +57,7 @@ window.initEditor = async function (slug = null) {
     // Reset form
     document.getElementById('fm-title').value = '';
     document.getElementById('fm-slug').value = '';
-    document.getElementById('fm-published').value = new Date().toISOString().split('T')[0];
+    document.getElementById('fm-published').value = localDateString();
     document.getElementById('fm-description').value = '';
     document.getElementById('fm-category').value = '';
     document.getElementById('fm-tags').value = '';
@@ -102,7 +118,7 @@ document.getElementById('btn-save').addEventListener('click', async () => {
 
     const frontmatter = {
         title,
-        published: document.getElementById('fm-published').value || new Date().toISOString().split('T')[0],
+        published: document.getElementById('fm-published').value || localDateString(),
         description: document.getElementById('fm-description').value.trim(),
         category: document.getElementById('fm-category').value.trim(),
         tags,
@@ -163,12 +179,7 @@ document.getElementById('btn-preview-toggle').addEventListener('click', () => {
 });
 
 // Live preview
-document.getElementById('editor-content').addEventListener('input', () => {
-    updateStatusBar();
-    if (!previewVisible) return;
-    clearTimeout(previewDebounce);
-    previewDebounce = setTimeout(updatePreview, 500);
-});
+document.getElementById('editor-content').addEventListener('input', onEditorContentChanged);
 
 async function updatePreview() {
     const content = document.getElementById('editor-content').value;
@@ -341,7 +352,7 @@ function doReplace() {
     const textarea = document.getElementById('editor-content');
     const pos = findMatches[findIndex];
     textarea.value = textarea.value.substring(0, pos) + replacement + textarea.value.substring(pos + query.length);
-    updateStatusBar();
+    onEditorContentChanged();
     doFind(); // Re-search
 }
 
@@ -454,7 +465,7 @@ function insertAtCursor(text) {
     const newPos = start + text.length;
     textarea.setSelectionRange(newPos, newPos);
     textarea.focus();
-    updateStatusBar();
+    onEditorContentChanged();
 }
 
 // ─── Toolbar Actions ───────────────────
@@ -525,7 +536,7 @@ document.querySelector('.editor-toolbar').addEventListener('click', (e) => {
     const newPos = start + insert.length + cursorOffset;
     textarea.setSelectionRange(newPos, newPos);
     textarea.focus();
-    updateStatusBar();
+    onEditorContentChanged();
 });
 
 // ─── Keyboard Shortcuts ────────────────
@@ -574,7 +585,7 @@ document.getElementById('editor-content').addEventListener('keydown', (e) => {
             textarea.value = textarea.value.substring(0, start) + '  ' + textarea.value.substring(end);
             textarea.selectionStart = textarea.selectionEnd = start + 2;
         }
-        updateStatusBar();
+        onEditorContentChanged();
         return;
     }
 
@@ -593,14 +604,14 @@ document.getElementById('editor-content').addEventListener('keydown', (e) => {
                 e.preventDefault();
                 textarea.value = content.substring(0, lineStart) + '\n' + content.substring(pos);
                 textarea.selectionStart = textarea.selectionEnd = lineStart + 1;
-                updateStatusBar();
+                onEditorContentChanged();
                 return;
             }
             e.preventDefault();
             const insert = `\n${ulMatch[1]}${ulMatch[2]} `;
             textarea.value = content.substring(0, pos) + insert + content.substring(pos);
             textarea.selectionStart = textarea.selectionEnd = pos + insert.length;
-            updateStatusBar();
+            onEditorContentChanged();
             return;
         }
 
@@ -611,7 +622,7 @@ document.getElementById('editor-content').addEventListener('keydown', (e) => {
                 e.preventDefault();
                 textarea.value = content.substring(0, lineStart) + '\n' + content.substring(pos);
                 textarea.selectionStart = textarea.selectionEnd = lineStart + 1;
-                updateStatusBar();
+                onEditorContentChanged();
                 return;
             }
             e.preventDefault();
@@ -619,7 +630,7 @@ document.getElementById('editor-content').addEventListener('keydown', (e) => {
             const insert = `\n${olMatch[1]}${nextNum}. `;
             textarea.value = content.substring(0, pos) + insert + content.substring(pos);
             textarea.selectionStart = textarea.selectionEnd = pos + insert.length;
-            updateStatusBar();
+            onEditorContentChanged();
             return;
         }
     }
@@ -650,7 +661,7 @@ document.getElementById('editor-content').addEventListener('keypress', (e) => {
             textarea.value = textarea.value.substring(0, start) + char + pairs[char] + textarea.value.substring(end);
             textarea.selectionStart = textarea.selectionEnd = start + 1;
         }
-        updateStatusBar();
+        onEditorContentChanged();
     }
 });
 
