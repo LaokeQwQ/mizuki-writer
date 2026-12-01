@@ -20,9 +20,10 @@ function isValidPassword(password) {
         && Buffer.byteLength(password, 'utf8') <= 72;
 }
 
-// JWT 认证中间件
+// JWT 认证中间件（头像接口允许所有已登录用户更新自己的头像，管理接口单独要求 admin）
 router.use(authMiddleware);
-router.use(requireRole('admin'));
+router.use(requireRole('admin', 'editor'));
+const requireAdmin = requireRole('admin');
 
 // ─── 头像上传配置 ───────────────────────
 const uploadsDir = path.join(__dirname, '..', 'public', 'uploads', 'avatars');
@@ -101,7 +102,7 @@ function removeUploadedFile(filePath) {
 // ─── 用户管理 ───────────────────────────
 
 // 获取用户列表
-router.get('/users', async (req, res) => {
+router.get('/users', requireAdmin, async (req, res) => {
     try {
         const { rows } = await pool.query(
             'SELECT id, username, nickname, avatar, role, created_at FROM users ORDER BY created_at ASC'
@@ -113,7 +114,7 @@ router.get('/users', async (req, res) => {
 });
 
 // 新增用户
-router.post('/users', async (req, res) => {
+router.post('/users', requireAdmin, async (req, res) => {
     try {
         const { username, nickname, password, role } = req.body || {};
         if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
@@ -150,7 +151,7 @@ router.post('/users', async (req, res) => {
 });
 
 // 删除用户
-router.delete('/users/:username', async (req, res) => {
+router.delete('/users/:username', requireAdmin, async (req, res) => {
     try {
         const targetUsername = req.params.username;
         if (typeof targetUsername !== 'string' || !targetUsername || targetUsername.length > 64) {
@@ -230,7 +231,7 @@ router.post('/avatar', upload.single('avatar'), async (req, res) => {
 // ─── 日志查询 ───────────────────────────
 
 // 操作日志
-router.get('/logs', async (req, res) => {
+router.get('/logs', requireAdmin, async (req, res) => {
     try {
         const page = parsePage(req.query.page, 0);
         const pageSize = parsePageSize(req.query.pageSize, 30, 100);
@@ -242,7 +243,7 @@ router.get('/logs', async (req, res) => {
 });
 
 // 登录历史
-router.get('/login-history', async (req, res) => {
+router.get('/login-history', requireAdmin, async (req, res) => {
     try {
         const page = parsePage(req.query.page, 0);
         const pageSize = parsePageSize(req.query.pageSize, 30, 100);

@@ -27,18 +27,46 @@ function getAssetsDir() {
     return path.join(blogDir, 'src', 'assets');
 }
 
+function todayUtcDate() {
+    const now = new Date();
+    return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+}
+
+function parseFrontmatterDate(value) {
+    if (value instanceof Date) {
+        if (Number.isNaN(value.getTime())) throw new Error('published 日期格式无效');
+        return value;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (ymdMatch) {
+            const year = Number(ymdMatch[1]);
+            const month = Number(ymdMatch[2]);
+            const day = Number(ymdMatch[3]);
+            const date = new Date(Date.UTC(year, month - 1, day));
+            if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+                throw new Error('published 日期格式无效');
+            }
+            return date;
+        }
+        const parsed = new Date(trimmed);
+        if (Number.isNaN(parsed.getTime())) throw new Error('published 日期格式无效');
+        return parsed;
+    }
+    if (typeof value === 'number') {
+        const parsed = new Date(value);
+        if (Number.isNaN(parsed.getTime())) throw new Error('published 日期格式无效');
+        return parsed;
+    }
+    throw new Error('published 日期格式无效');
+}
+
 // Normalize frontmatter dates
 function normalizeFrontmatter(fm) {
     const result = { ...fm };
     if (result.published !== undefined && result.published !== null && result.published !== '') {
-        if (typeof result.published !== 'string'
-            && typeof result.published !== 'number'
-            && !(result.published instanceof Date)) {
-            throw new Error('published 日期格式无效');
-        }
-        const d = new Date(result.published);
-        if (Number.isNaN(d.getTime())) throw new Error('published 日期格式无效');
-        result.published = d;
+        result.published = parseFrontmatterDate(result.published);
     }
     return result;
 }
@@ -184,7 +212,7 @@ function validatePostFrontmatter(value, slug) {
         }
     }
     if (result.published === undefined || result.published === null || result.published === '') {
-        result.published = new Date();
+        result.published = todayUtcDate();
     }
     if (!result.title) result.title = slug;
     try {
@@ -378,7 +406,7 @@ router.post('/', async (req, res) => {
         const fm = validatePostFrontmatter({
             ...frontmatter,
             title: frontmatter.title ?? slug,
-            published: frontmatter.published ?? new Date(),
+            published: frontmatter.published ?? todayUtcDate(),
             description: frontmatter.description ?? '',
             tags: frontmatter.tags ?? [],
             category: frontmatter.category ?? '',

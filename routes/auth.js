@@ -1,23 +1,70 @@
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool from '../lib/db.js';
 import { logLogin, logAction } from '../lib/logger.js';
-import { authMiddleware, getBearerToken, userFromToken, VALID_ROLES } from '../lib/auth.js';
+import {
+    authMiddleware,
+    clearAuthCookie,
+    getCookieToken,
+    getRequestToken,
+    setAuthCookie,
+    signAuthToken,
+    userFromToken,
+    VALID_ROLES,
+} from '../lib/auth.js';
 import { getClientIp, sendInternalError } from '../lib/http.js';
 
 const router = express.Router();
 
 // ─── Rate limiting (simple in-memory) ──
-const loginAttempts = new Map();
-const setupAttempts = new Map();
-const MAX_ATTEMPTS = 5;
 const WINDOW_MS = 15 * 60 * 1000; // 15 min
-const MAX_TRACKED_IPS = 10_000;
-const MAX_SETUP_ATTEMPTS = 10;
-
+const MAX_TRACKED_KEYS = 10_000;
 const BCRYPT_COST = 12;
+
+function createRateLimiter(maxAttempts) {
+    const attempts = new Map();
+
+    function prune(now) {
+        for (const [key, record] of attempts) {
+            if (now - record.firstAttempt > WINDOW_MS) attempts.delete(key);
+        }
+        if (attempts.size < MAX_TRACKED_KEYS) return;
+        const oldest = attempts.keys().next().value;
+        if (oldest !== undefined) attempts.delete(oldest);
+    }
+
+    return {
+        allow(key) {
+            const now = Date.now();
+            prune(now);
+            const record = attempts.get(key);
+            if (!record) return true;
+            if (now - record.firstAttempt > WINDOW_MS) {
+                attempts.delete(key);
+                return true;
+            }
+            return record.count < maxAttempts;
+        },
+        record(key) {
+            const now = Date.now();
+            prune(now);
+            const record = attempts.get(key);
+            if (!record || now - record.firstAttempt > WINDOW_MS) {
+                attempts.set(key, { count: 1, firstAttempt: now });
+            } else {
+                record.count++;
+            }
+        },
+        clear(key) {
+            attempts.delete(key);
+        },
+    };
+}
+
+const loginLimiter = createRateLimiter(5);
+const setupLimiter = createRateLimiter(10);
+const passwordLimiter = createRateLimiter(5);
 
 function isValidPassword(password) {
     return typeof password === 'string'
@@ -30,64 +77,6 @@ let dummyHashPromise = null;
 function getDummyHash() {
     dummyHashPromise ??= bcrypt.hash(crypto.randomBytes(32).toString('hex'), BCRYPT_COST);
     return dummyHashPromise;
-}
-
-function pruneRateLimit(now = Date.now()) {
-    for (const [ip, record] of loginAttempts) {
-        if (now - record.firstAttempt > WINDOW_MS) loginAttempts.delete(ip);
-    }
-    if (loginAttempts.size < MAX_TRACKED_IPS) return;
-    const oldest = loginAttempts.keys().next().value;
-    if (oldest) loginAttempts.delete(oldest);
-}
-
-function checkRateLimit(ip) {
-    const now = Date.now();
-    pruneRateLimit(now);
-    const record = loginAttempts.get(ip);
-    if (!record) return true;
-    if (now - record.firstAttempt > WINDOW_MS) {
-        loginAttempts.delete(ip);
-        return true;
-    }
-    return record.count < MAX_ATTEMPTS;
-}
-
-function recordAttempt(ip) {
-    const now = Date.now();
-    pruneRateLimit(now);
-    const record = loginAttempts.get(ip);
-    if (!record || now - record.firstAttempt > WINDOW_MS) {
-        loginAttempts.set(ip, { count: 1, firstAttempt: now });
-    } else {
-        record.count++;
-    }
-}
-
-function clearAttempts(ip) {
-    loginAttempts.delete(ip);
-}
-
-function checkSetupRateLimit(ip) {
-    const now = Date.now();
-    for (const [trackedIp, record] of setupAttempts) {
-        if (now - record.firstAttempt > WINDOW_MS) setupAttempts.delete(trackedIp);
-    }
-    if (setupAttempts.size >= MAX_TRACKED_IPS && !setupAttempts.has(ip)) {
-        const oldest = setupAttempts.keys().next().value;
-        if (oldest) setupAttempts.delete(oldest);
-    }
-    const record = setupAttempts.get(ip);
-    if (!record) {
-        setupAttempts.set(ip, { count: 0, firstAttempt: now });
-        return true;
-    }
-    return record.count < MAX_SETUP_ATTEMPTS;
-}
-
-function recordSetupAttempt(ip) {
-    const record = setupAttempts.get(ip);
-    if (record) record.count++;
 }
 
 // ─── Setup Token ───────────────────────
@@ -132,20 +121,33 @@ async function ensureSetupToken() {
 router.get('/check', async (req, res) => {
     try {
         const { rows } = await pool.query('SELECT COUNT(*) as cnt FROM users');
-        const needsSetup = parseInt(rows[0].cnt) === 0;
+        const needsSetup = Number.parseInt(rows[0].cnt, 10) === 0;
 
-        const token = getBearerToken(req);
-        let loggedIn = false;
+        const { token, source } = getRequestToken(req);
+        let user = null;
 
         if (token && process.env.JWT_SECRET) {
-            loggedIn = Boolean(await userFromToken(token));
+            user = await userFromToken(token);
+            if (!user && source === 'cookie') {
+                clearAuthCookie(res, req);
+            }
         }
 
-        res.json({
+        const response = {
             needsSetup,
             needsToken: needsSetup,
-            loggedIn,
-        });
+            loggedIn: Boolean(user),
+        };
+        if (user) {
+            response.user = {
+                username: user.username,
+                nickname: user.nickname || user.username,
+                avatar: user.avatar || '',
+                role: user.role,
+            };
+        }
+
+        res.json(response);
     } catch (err) {
         sendInternalError(res, err, '检查认证状态失败');
     }
@@ -155,24 +157,24 @@ router.get('/check', async (req, res) => {
 router.post('/setup', async (req, res) => {
     try {
         const ip = getClientIp(req);
-        if (!checkSetupRateLimit(ip)) {
+        if (!setupLimiter.allow(ip)) {
             return res.status(429).json({ error: '初始化尝试次数过多，请15分钟后再试' });
         }
 
         const { username, password, token } = req.body || {};
 
         if (!timingSafeStringEqual(token, setupToken)) {
-            recordSetupAttempt(ip);
+            setupLimiter.record(ip);
             return res.status(403).json({ error: '安全令牌无效，请查看服务器日志获取令牌' });
         }
 
         const uname = typeof username === 'string' && username.trim() ? username.trim() : 'admin';
         if (!/^[a-zA-Z0-9_-]{2,32}$/.test(uname)) {
-            recordSetupAttempt(ip);
+            setupLimiter.record(ip);
             return res.status(400).json({ error: '用户名只能包含字母、数字、下划线和连字符，2-32 位' });
         }
         if (!isValidPassword(password)) {
-            recordSetupAttempt(ip);
+            setupLimiter.record(ip);
             return res.status(400).json({ error: '密码长度需为 6-72 字节' });
         }
 
@@ -197,7 +199,7 @@ router.post('/setup', async (req, res) => {
             if (!timingSafeStringEqual(token, setupToken)) {
                 await client.query('ROLLBACK');
                 transactionActive = false;
-                recordSetupAttempt(ip);
+                setupLimiter.record(ip);
                 return res.status(403).json({ error: '安全令牌无效，请查看服务器日志获取令牌' });
             }
 
@@ -217,17 +219,14 @@ router.post('/setup', async (req, res) => {
 
         // Invalidate setup token
         setupToken = null;
-        setupAttempts.delete(ip);
+        setupLimiter.clear(ip);
         console.log(`✅ 管理员账户已设置 (来自 IP: ${ip})`);
         await logAction('初始化设置', `管理员 "${uname}" 已创建`, uname, ip);
 
-        const jwtToken = jwt.sign(
-            { username: uname, role: 'admin' },
-            process.env.JWT_SECRET,
-            { expiresIn: '7d' }
-        );
+        const jwtToken = signAuthToken({ username: uname, role: 'admin', token_version: 0 });
+        setAuthCookie(res, req, jwtToken);
 
-        res.json({ success: true, token: jwtToken, username: uname, nickname: uname, avatar: '', role: 'admin' });
+        res.json({ success: true, username: uname, nickname: uname, avatar: '', role: 'admin' });
     } catch (err) {
         if (err?.code === '23505') {
             return res.status(409).json({ error: '管理员账户已被创建，请重新登录' });
@@ -241,27 +240,27 @@ router.post('/login', async (req, res) => {
     const ip = getClientIp(req);
     const ua = req.headers['user-agent'] || '';
 
-    if (!checkRateLimit(ip)) {
+    if (!loginLimiter.allow(ip)) {
         return res.status(429).json({ error: '登录尝试次数过多，请15分钟后再试' });
     }
 
     const { username, password } = req.body || {};
     if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
-        recordAttempt(ip);
+        loginLimiter.record(ip);
         return res.status(400).json({ error: '用户名和密码不能为空' });
     }
     if (username.length > 64) {
-        recordAttempt(ip);
+        loginLimiter.record(ip);
         return res.status(400).json({ error: '用户名格式无效' });
     }
     if (Buffer.byteLength(password, 'utf8') > 256) {
-        recordAttempt(ip);
+        loginLimiter.record(ip);
         return res.status(400).json({ error: '密码长度无效' });
     }
 
     try {
         const { rows } = await pool.query(
-            'SELECT username, nickname, password_hash, avatar, role FROM users WHERE username = $1',
+            'SELECT username, nickname, password_hash, avatar, role, token_version FROM users WHERE username = $1',
             [username]
         );
 
@@ -272,24 +271,20 @@ router.post('/login', async (req, res) => {
         const valid = await bcrypt.compare(password, accountUsable ? user.password_hash : await getDummyHash());
 
         if (!accountUsable || !valid) {
-            recordAttempt(ip);
+            loginLimiter.record(ip);
             await logLogin(username, ip, ua, false);
             return res.status(401).json({ error: '用户名或密码错误' });
         }
 
-        clearAttempts(ip);
+        loginLimiter.clear(ip);
         await logLogin(username, ip, ua, true);
         await logAction('用户登录', `IP: ${ip}`, username, ip);
 
-        const jwtToken = jwt.sign(
-            { username: user.username, role: user.role },
-            process.env.JWT_SECRET,
-            { expiresIn: '7d' }
-        );
+        const jwtToken = signAuthToken(user);
+        setAuthCookie(res, req, jwtToken);
 
         res.json({
             success: true,
-            token: jwtToken,
             username: user.username,
             nickname: user.nickname || user.username,
             avatar: user.avatar || '',
@@ -297,6 +292,88 @@ router.post('/login', async (req, res) => {
         });
     } catch (err) {
         sendInternalError(res, err, '用户登录失败');
+    }
+});
+
+// 退出登录 — 清除 HttpOnly Cookie
+router.post('/logout', async (req, res) => {
+    try {
+        const { token } = getRequestToken(req);
+        if (token && process.env.JWT_SECRET) {
+            const user = await userFromToken(token).catch(() => null);
+            if (user) {
+                await logAction('退出登录', `IP: ${getClientIp(req)}`, user.username, getClientIp(req));
+            }
+        }
+        clearAuthCookie(res, req);
+        res.json({ success: true });
+    } catch (err) {
+        sendInternalError(res, err, '退出登录失败');
+    }
+});
+
+// 修改当前用户密码 — 同时使该账户其他已签发会话失效
+router.post('/password', authMiddleware, async (req, res) => {
+    const ip = getClientIp(req);
+    const limiterKey = `${ip}:${req.user.username}`;
+
+    if (!passwordLimiter.allow(limiterKey)) {
+        return res.status(429).json({ error: '修改密码尝试次数过多，请15分钟后再试' });
+    }
+
+    const { currentPassword, newPassword } = req.body || {};
+    if (typeof currentPassword !== 'string' || !currentPassword || Buffer.byteLength(currentPassword, 'utf8') > 256) {
+        passwordLimiter.record(limiterKey);
+        return res.status(400).json({ error: '请输入当前密码' });
+    }
+    if (!isValidPassword(newPassword)) {
+        return res.status(400).json({ error: '新密码长度需为 6-72 字节' });
+    }
+    if (newPassword === currentPassword) {
+        return res.status(400).json({ error: '新密码不能与当前密码相同' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            'SELECT password_hash FROM users WHERE username = $1',
+            [req.user.username]
+        );
+        if (rows.length === 0) {
+            return res.status(401).json({ error: '用户不存在' });
+        }
+
+        const valid = await bcrypt.compare(currentPassword, rows[0].password_hash);
+        if (!valid) {
+            passwordLimiter.record(limiterKey);
+            return res.status(400).json({ error: '当前密码错误' });
+        }
+
+        const nextHash = await bcrypt.hash(newPassword, BCRYPT_COST);
+        const updated = await pool.query(
+            'UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE username = $2 RETURNING token_version',
+            [nextHash, req.user.username]
+        );
+        if (updated.rowCount === 0) {
+            return res.status(401).json({ error: '用户不存在' });
+        }
+
+        passwordLimiter.clear(limiterKey);
+        await logAction('修改密码', '已更新账户密码并刷新会话', req.user.username, ip);
+
+        // Rotate the current browser's cookie to the new token_version so this
+        // session stays signed in while all other sessions are revoked.
+        if (getCookieToken(req)) {
+            const nextToken = signAuthToken({
+                username: req.user.username,
+                role: req.user.role,
+                token_version: updated.rows[0].token_version,
+            });
+            setAuthCookie(res, req, nextToken);
+        }
+
+        res.json({ success: true });
+    } catch (err) {
+        sendInternalError(res, err, '修改密码失败');
     }
 });
 

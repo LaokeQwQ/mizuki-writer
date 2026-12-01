@@ -505,15 +505,15 @@
 
         <!-- Settings Tabs -->
         <div class="settings-tabs">
-          <button class="settings-tab active" data-tab="users">
+          <button class="settings-tab active" data-tab="users" data-admin-only="true">
             <span class="material-symbols-rounded">group</span>
             用户管理
           </button>
-          <button class="settings-tab" data-tab="login-history">
+          <button class="settings-tab" data-tab="login-history" data-admin-only="true">
             <span class="material-symbols-rounded">history</span>
             登录日志
           </button>
-          <button class="settings-tab" data-tab="operation-logs">
+          <button class="settings-tab" data-tab="operation-logs" data-admin-only="true">
             <span class="material-symbols-rounded">receipt_long</span>
             操作日志
           </button>
@@ -521,10 +521,14 @@
             <span class="material-symbols-rounded">account_circle</span>
             头像设置
           </button>
+          <button class="settings-tab" data-tab="security">
+            <span class="material-symbols-rounded">lock</span>
+            账号安全
+          </button>
         </div>
 
         <!-- Tab: Users -->
-        <div class="settings-panel" id="tab-users">
+        <div class="settings-panel" id="tab-users" data-admin-only="true">
           <div class="settings-card">
             <h3>新增管理用户</h3>
             <form id="add-user-form" class="add-user-form">
@@ -564,7 +568,7 @@
         </div>
 
         <!-- Tab: Login History -->
-        <div class="settings-panel hidden" id="tab-login-history">
+        <div class="settings-panel hidden" id="tab-login-history" data-admin-only="true">
           <div class="settings-card">
             <div class="log-table-header">
               <h3>登录历史</h3>
@@ -575,7 +579,7 @@
         </div>
 
         <!-- Tab: Operation Logs -->
-        <div class="settings-panel hidden" id="tab-operation-logs">
+        <div class="settings-panel hidden" id="tab-operation-logs" data-admin-only="true">
           <div class="settings-card">
             <div class="log-table-header">
               <h3>操作日志</h3>
@@ -606,6 +610,34 @@
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+
+        <!-- Tab: Security (Change Password) -->
+        <div class="settings-panel hidden" id="tab-security">
+          <div class="settings-card">
+            <h3>修改密码</h3>
+            <p class="form-hint" style="margin-bottom:16px">修改密码后，当前账户在其他设备上的登录会话将自动失效。</p>
+            <form id="change-password-form" class="add-user-form">
+              <div class="fm-group">
+                <label for="current-password">当前密码</label>
+                <input type="password" id="current-password" placeholder="输入当前密码" autocomplete="current-password" required>
+              </div>
+              <div class="fm-row">
+                <div class="fm-group">
+                  <label for="new-password-change">新密码</label>
+                  <input type="password" id="new-password-change" placeholder="至少6位（最多72字节）" minlength="6" autocomplete="new-password" required>
+                </div>
+                <div class="fm-group">
+                  <label for="confirm-password-change">确认新密码</label>
+                  <input type="password" id="confirm-password-change" placeholder="再次输入新密码" minlength="6" autocomplete="new-password" required>
+                </div>
+              </div>
+              <button type="submit" class="btn-primary compact" style="width:auto;">
+                <span class="material-symbols-rounded">key</span>
+                更新密码
+              </button>
+            </form>
           </div>
         </div>
       </section>

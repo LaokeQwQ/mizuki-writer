@@ -1,13 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 
 import matter from 'gray-matter';
 
+import {
+    AUTH_COOKIE_NAME,
+    createCsrfMiddleware,
+    getCookieToken,
+    getRequestToken,
+    isAllowedOrigin,
+    isSecureCookie,
+    parseCookies,
+} from '../lib/auth.js';
 import { parseFrontmatter, stringifyFrontmatter } from '../lib/frontmatter.js';
 import { fetchJsonWithTimeout } from '../lib/fetch.js';
 import { parseArrayLiteral } from '../lib/safe-literal.js';
 import { renderSafeMarkdown } from '../lib/markdown.js';
+import { getMaxPageBackups, pruneResourceBackups } from '../routes/pages.js';
 import { detectImageType } from '../routes/settings.js';
 
 test('front matter parsing does not grow gray-matter\'s global cache', () => {
@@ -20,11 +33,209 @@ test('front matter parsing does not grow gray-matter\'s global cache', () => {
     assert.equal(Object.keys(matter.cache).length, before);
 });
 
-test('front matter round-trips through stringify', () => {
-    const output = stringifyFrontmatter('Hello\n', { title: 'T', tags: ['a', 'b'], draft: false });
+test('front matter disables gray-matter JavaScript eval engine', () => {
+    assert.throws(
+        () => parseFrontmatter('---js\n{ title: (function(){ throw new Error("should not run"); })() }\n---\nBody\n'),
+        /不支持 JavaScript frontmatter/,
+    );
+    assert.throws(
+        () => parseFrontmatter('---javascript\n{ title: "x" }\n---\nBody\n'),
+        /不支持 JavaScript frontmatter/,
+    );
+});
+
+test('front matter round-trips through stringify and preserves YYYY-MM-DD dates', () => {
+    const output = stringifyFrontmatter('Hello\n', {
+        title: 'T',
+        published: new Date('2024-01-02T00:00:00.000Z'),
+        updated: new Date('2024-03-04T00:00:00.000Z'),
+        precise: new Date('2024-01-02T10:30:00.000Z'),
+        note: '2024-01-02T00:00:00.000Z',
+        description: 'line1\npublished: 2024-01-02T00:00:00.000Z',
+        tags: ['a', 'b'],
+        draft: false,
+    });
+    assert.match(output, /^published: 2024-01-02$/m);
+    assert.match(output, /^updated: 2024-03-04$/m);
+    assert.match(output, /^precise: 2024-01-02T10:30:00\.000Z$/m);
+    assert.match(output, /note: '2024-01-02T00:00:00\.000Z'/);
+
     const { data, content } = parseFrontmatter(output);
-    assert.deepEqual(data, { title: 'T', tags: ['a', 'b'], draft: false });
+    assert.ok(data.published instanceof Date);
+    assert.equal(data.published.toISOString(), '2024-01-02T00:00:00.000Z');
+    assert.ok(data.updated instanceof Date);
+    assert.equal(data.updated.toISOString(), '2024-03-04T00:00:00.000Z');
+    assert.equal(data.precise.toISOString(), '2024-01-02T10:30:00.000Z');
+    assert.equal(data.note, '2024-01-02T00:00:00.000Z');
+    assert.equal(data.description, 'line1\npublished: 2024-01-02T00:00:00.000Z');
+    assert.deepEqual(data.tags, ['a', 'b']);
+    assert.equal(data.draft, false);
     assert.equal(content.trim(), 'Hello');
+});
+
+test('cookie auth helpers parse tokens and choose Secure flag appropriately', () => {
+    const cookies = parseCookies(`other=1; ${AUTH_COOKIE_NAME}=abc.def.ghi; theme=dark`);
+    assert.equal(cookies[AUTH_COOKIE_NAME], 'abc.def.ghi');
+    assert.equal(getCookieToken({ headers: { cookie: `${AUTH_COOKIE_NAME}=tok123` } }), 'tok123');
+
+    assert.deepEqual(
+        getRequestToken({ headers: { authorization: 'Bearer b1', cookie: `${AUTH_COOKIE_NAME}=c1` } }),
+        { token: 'b1', source: 'bearer' },
+    );
+    assert.deepEqual(
+        getRequestToken({ headers: { cookie: `${AUTH_COOKIE_NAME}=c1` } }),
+        { token: 'c1', source: 'cookie' },
+    );
+    assert.deepEqual(getRequestToken({ headers: {} }), { token: null, source: null });
+
+    const prevSecure = process.env.COOKIE_SECURE;
+    const prevHsts = process.env.ENABLE_HSTS;
+    try {
+        delete process.env.COOKIE_SECURE;
+        delete process.env.ENABLE_HSTS;
+        assert.equal(isSecureCookie({ secure: false }), false);
+        assert.equal(isSecureCookie({ secure: true }), true);
+        process.env.ENABLE_HSTS = 'true';
+        assert.equal(isSecureCookie({ secure: false }), true);
+        process.env.COOKIE_SECURE = 'false';
+        assert.equal(isSecureCookie({ secure: true }), false);
+    } finally {
+        if (prevSecure === undefined) delete process.env.COOKIE_SECURE; else process.env.COOKIE_SECURE = prevSecure;
+        if (prevHsts === undefined) delete process.env.ENABLE_HSTS; else process.env.ENABLE_HSTS = prevHsts;
+    }
+});
+
+test('CSRF middleware protects cookie-authenticated mutations while allowing valid same-origin fetch', () => {
+    const middleware = createCsrfMiddleware(['https://panel.example.com']);
+
+    const run = ({ method = 'POST', headers = {}, secure = false }) => {
+        let nextCalled = false;
+        let statusCode = 200;
+        let payload = null;
+        const req = {
+            method,
+            secure,
+            headers,
+            get: (name) => headers[name.toLowerCase()],
+        };
+        const res = {
+            status(code) { statusCode = code; return this; },
+            json(body) { payload = body; return this; },
+        };
+        middleware(req, res, () => { nextCalled = true; });
+        return { nextCalled, statusCode, payload };
+    };
+
+    // Safe method passes.
+    assert.equal(run({ method: 'GET', headers: { cookie: `${AUTH_COOKIE_NAME}=t` } }).nextCalled, true);
+
+    // Same-origin cookie POST with X-Requested-With passes.
+    assert.equal(run({
+        headers: {
+            host: 'admin.example.com',
+            origin: 'https://admin.example.com',
+            'sec-fetch-site': 'same-origin',
+            cookie: `${AUTH_COOKIE_NAME}=t`,
+            'x-requested-with': 'fetch',
+        },
+        secure: true,
+    }).nextCalled, true);
+
+    // Cookie POST missing X-Requested-With is rejected (HTML form / no-cors CSRF).
+    assert.equal(run({
+        headers: {
+            host: 'admin.example.com',
+            origin: 'https://admin.example.com',
+            cookie: `${AUTH_COOKIE_NAME}=t`,
+        },
+    }).statusCode, 403);
+
+    // Cross-site Origin is rejected even with header.
+    assert.equal(run({
+        headers: {
+            host: 'admin.example.com',
+            origin: 'https://evil.example.com',
+            'sec-fetch-site': 'cross-site',
+            cookie: `${AUTH_COOKIE_NAME}=t`,
+            'x-requested-with': 'fetch',
+        },
+    }).statusCode, 403);
+
+    // Sandboxed iframe Origin: null is rejected.
+    assert.equal(run({
+        headers: {
+            host: 'admin.example.com',
+            origin: 'null',
+            cookie: `${AUTH_COOKIE_NAME}=t`,
+            'x-requested-with': 'fetch',
+        },
+    }).statusCode, 403);
+
+    // Explicitly allowed CORS_ORIGIN passes with header.
+    assert.equal(run({
+        headers: {
+            host: 'api.example.com',
+            origin: 'https://panel.example.com',
+            'sec-fetch-site': 'cross-site',
+            cookie: `${AUTH_COOKIE_NAME}=t`,
+            'x-requested-with': 'fetch',
+        },
+    }).nextCalled, true);
+
+    // Explicit Bearer auth without browser Origin passes.
+    assert.equal(run({
+        headers: {
+            host: 'admin.example.com',
+            authorization: 'Bearer t',
+        },
+    }).nextCalled, true);
+
+    // HTTP Origin targeting known-HTTPS endpoint is rejected.
+    assert.equal(isAllowedOrigin('http://admin.example.com', { secure: true, headers: { host: 'admin.example.com' } }), false);
+});
+
+test('backup pruning keeps only the newest N backups per resource and ignores unrelated files', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mizuki-backups-'));
+    try {
+        const files = [
+            'friends-data-1000-aa01.bak',
+            'friends-data-2000-aa02.bak',
+            'friends-data-3000-aa03.bak',
+            'friends-data-4000-aa04.bak',
+            'about-1000-bb01.bak',
+            'notes.txt',
+        ];
+        for (const name of files) fs.writeFileSync(path.join(dir, name), name);
+        fs.symlinkSync(path.join(dir, 'notes.txt'), path.join(dir, 'friends-data-500-cc01.bak'));
+
+        const removed = pruneResourceBackups(dir, 'friends-data', 2, 'friends-data-4000-aa04.bak');
+        assert.equal(removed, 2);
+
+        const remaining = fs.readdirSync(dir).sort();
+        assert.deepEqual(remaining, [
+            'about-1000-bb01.bak',
+            'friends-data-3000-aa03.bak',
+            'friends-data-4000-aa04.bak',
+            'friends-data-500-cc01.bak', // symlink untouched
+            'notes.txt',
+        ]);
+
+        const prevEnv = process.env.MAX_PAGE_BACKUPS;
+        try {
+            delete process.env.MAX_PAGE_BACKUPS;
+            assert.equal(getMaxPageBackups(), 20);
+            process.env.MAX_PAGE_BACKUPS = '5';
+            assert.equal(getMaxPageBackups(), 5);
+            process.env.MAX_PAGE_BACKUPS = '9999';
+            assert.equal(getMaxPageBackups(), 500);
+            process.env.MAX_PAGE_BACKUPS = 'invalid';
+            assert.equal(getMaxPageBackups(), 20);
+        } finally {
+            if (prevEnv === undefined) delete process.env.MAX_PAGE_BACKUPS; else process.env.MAX_PAGE_BACKUPS = prevEnv;
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test('safe literal parser follows JS string escape semantics', () => {

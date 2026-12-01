@@ -3,6 +3,8 @@
    ============================================ */
 
 let editingSlug = null;
+let originalPublishedRaw = null;
+let originalPublishedDate = '';
 let previewVisible = false;
 let previewDebounce = null;
 let editorLoadRequest = 0;
@@ -39,10 +41,19 @@ function onEditorContentChanged() {
     previewDebounce = setTimeout(updatePreview, 500);
 }
 
+function formatPublishedInput(value) {
+    if (!value) return '';
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return value.trim();
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? '' : parsed.toISOString().split('T')[0];
+}
+
 // ─── Init Editor ───────────────────────
 window.initEditor = async function (slug = null) {
     const requestId = ++editorLoadRequest;
     editingSlug = slug;
+    originalPublishedRaw = null;
+    originalPublishedDate = '';
     previewVisible = false;
     const previewPane = document.getElementById('editor-preview-pane');
     const writePane = document.getElementById('editor-write-pane');
@@ -83,9 +94,12 @@ window.initEditor = async function (slug = null) {
             const data = await window.api(`/posts/${encodeURIComponent(slug)}`);
             if (requestId !== editorLoadRequest) return;
             const fm = data.frontmatter;
+            const publishedDate = formatPublishedInput(fm.published);
+            originalPublishedRaw = fm.published ?? null;
+            originalPublishedDate = publishedDate;
             document.getElementById('fm-title').value = fm.title || '';
             document.getElementById('fm-slug').value = slug;
-            document.getElementById('fm-published').value = fm.published ? new Date(fm.published).toISOString().split('T')[0] : '';
+            document.getElementById('fm-published').value = publishedDate;
             document.getElementById('fm-description').value = fm.description || '';
             document.getElementById('fm-category').value = fm.category || '';
             document.getElementById('fm-tags').value = (fm.tags || []).join(', ');
@@ -115,10 +129,14 @@ document.getElementById('btn-save').addEventListener('click', async () => {
 
     const tagsStr = document.getElementById('fm-tags').value;
     const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(Boolean) : [];
+    const publishedInput = document.getElementById('fm-published').value;
+    const published = editingSlug && originalPublishedRaw && publishedInput && publishedInput === originalPublishedDate
+        ? originalPublishedRaw
+        : (publishedInput || localDateString());
 
     const frontmatter = {
         title,
-        published: document.getElementById('fm-published').value || localDateString(),
+        published,
         description: document.getElementById('fm-description').value.trim(),
         category: document.getElementById('fm-category').value.trim(),
         tags,
@@ -145,6 +163,8 @@ document.getElementById('btn-save').addEventListener('click', async () => {
             document.getElementById('editor-title').textContent = '编辑文章';
             location.hash = `#/edit/${encodeURIComponent(slug)}`;
         }
+        originalPublishedRaw = published;
+        originalPublishedDate = formatPublishedInput(published);
         window.postsCache = [];
 
         const shouldBuild = await window.showConfirm(

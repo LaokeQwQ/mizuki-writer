@@ -5,11 +5,13 @@
 const API_BASE = '/api';
 
 // ─── State ─────────────────────────────
-let token = localStorage.getItem('mizuki_token') || null;
+// Clean up any legacy token left in localStorage from earlier versions; sessions
+// now live exclusively in an HttpOnly cookie.
+localStorage.removeItem('mizuki_token');
 let currentRoute = 'dashboard';
 let postsCache = [];
 let metaCache = { tags: [], categories: [] };
-let userProfile = null; // { username, nickname, avatar }
+let userProfile = null; // { username, nickname, avatar, role }
 let selectedPosts = new Set(); // 批量选择
 let managedPagesMeta = [];
 let currentManagedPage = null;
@@ -39,15 +41,21 @@ function handleUnauthorized() {
 }
 
 async function api(endpoint, options = {}) {
-    const headers = { 'Content-Type': 'application/json', ...options.headers };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const headers = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
+        ...options.headers,
+    };
 
     const res = await fetch(`${API_BASE}${endpoint}`, {
+        credentials: 'same-origin',
         ...options,
         headers,
     });
 
-    if (res.status === 401) handleUnauthorized();
+    if (res.status === 401 && endpoint !== '/auth/login' && endpoint !== '/auth/setup') {
+        handleUnauthorized();
+    }
 
     const data = await readJsonResponse(res);
     if (!res.ok) throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
@@ -100,6 +108,7 @@ async function checkAuth() {
         if (data.needsSetup) {
             showAuth('setup');
         } else if (data.loggedIn) {
+            if (data.user) storeSession(data.user);
             showApp();
         } else {
             showAuth('login');
@@ -134,17 +143,21 @@ function showApp() {
     navigateToHash();
 }
 
-// Settings (user management / logs) are admin-only on the server.
+// Admin-only settings tabs (users / audit logs) are hidden for editors, while
+// personal settings (avatar / password) stay available to every logged-in user.
 function applyRoleVisibility() {
-    const isAdmin = !userProfile?.role || userProfile.role === 'admin';
-    document.querySelectorAll('.nav-item[data-route="settings"]').forEach((item) => {
-        item.classList.toggle('hidden', !isAdmin);
+    const isAdmin = userProfile?.role === 'admin';
+    document.querySelectorAll('#page-settings .settings-tab[data-admin-only="true"]').forEach((tab) => {
+        tab.classList.toggle('hidden', !isAdmin);
     });
+    if (!isAdmin) {
+        document.querySelectorAll('#page-settings .settings-panel[data-admin-only="true"]').forEach((panel) => {
+            panel.classList.add('hidden');
+        });
+    }
 }
 
 function storeSession(data) {
-    token = data.token;
-    localStorage.setItem('mizuki_token', token);
     userProfile = {
         username: data.username,
         nickname: data.nickname,
@@ -155,7 +168,6 @@ function storeSession(data) {
 
 // Clear everything tied to the signed-in account.
 function resetSession() {
-    token = null;
     localStorage.removeItem('mizuki_token');
     userProfile = null;
     postsCache = [];
@@ -171,6 +183,11 @@ function resetSession() {
         clearInterval(buildPollInterval);
         buildPollInterval = null;
     }
+    ['users-list', 'login-history-list', 'operation-logs-list'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+    });
+    document.getElementById('change-password-form')?.reset();
 }
 
 function showAuthError(msg) {
@@ -228,6 +245,7 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
 // Logout
 async function logout(showMessage) {
     if (!(await confirmDiscardManagedChanges())) return;
+    await api('/auth/logout', { method: 'POST' }).catch(() => {});
     resetSession();
     showAuth('login');
     if (showMessage) showToast('已退出登录');
@@ -1550,10 +1568,39 @@ window.addEventListener('beforeunload', (event) => {
 let settingsLoaded = { users: false, loginHistory: false, logs: false };
 let settingsTabsBound = false;
 
-function loadSettings() {
+function activateSettingsTab(tabName) {
+    const tab = document.querySelector(`.settings-tab[data-tab="${tabName}"]`);
+    if (!tab || tab.classList.contains('hidden')) return;
+
+    document.querySelectorAll('.settings-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    document.querySelectorAll('.settings-panel').forEach(p => p.classList.add('hidden'));
+    document.getElementById(`tab-${tabName}`)?.classList.remove('hidden');
+
+    if (tabName === 'users' && !settingsLoaded.users) loadUsers();
+    if (tabName === 'login-history' && !settingsLoaded.loginHistory) loadLoginHistory();
+    if (tabName === 'operation-logs' && !settingsLoaded.logs) loadOperationLogs();
+    if (tabName === 'avatar') loadAvatarPreview();
+}
+
+async function loadSettings() {
     bindSettingsTabs();
-    // 默认加载用户列表
-    loadUsers();
+    if (!userProfile?.role) {
+        try {
+            userProfile = await api('/auth/profile');
+        } catch {
+            // Fall through; role visibility defaults to non-admin tabs.
+        }
+    }
+    applyRoleVisibility();
+
+    const activeVisibleTab = document.querySelector('#page-settings .settings-tab.active:not(.hidden)');
+    const fallbackTab = document.querySelector('#page-settings .settings-tab:not(.hidden)');
+    const targetTabName = activeVisibleTab?.dataset.tab || fallbackTab?.dataset.tab;
+    if (targetTabName) {
+        if (targetTabName === 'users') settingsLoaded.users = false;
+        activateSettingsTab(targetTabName);
+    }
 }
 
 // Bind tab handlers once; loadSettings() runs on every visit to #/settings and
@@ -1563,17 +1610,7 @@ function bindSettingsTabs() {
     settingsTabsBound = true;
     document.querySelectorAll('.settings-tab').forEach(tab => {
         tab.addEventListener('click', () => {
-            document.querySelectorAll('.settings-tab').forEach(t => t.classList.remove('active'));
-            tab.classList.add('active');
-            const tabName = tab.dataset.tab;
-            document.querySelectorAll('.settings-panel').forEach(p => p.classList.add('hidden'));
-            document.getElementById(`tab-${tabName}`).classList.remove('hidden');
-
-            // Lazy load
-            if (tabName === 'users' && !settingsLoaded.users) loadUsers();
-            if (tabName === 'login-history' && !settingsLoaded.loginHistory) loadLoginHistory();
-            if (tabName === 'operation-logs' && !settingsLoaded.logs) loadOperationLogs();
-            if (tabName === 'avatar') loadAvatarPreview();
+            activateSettingsTab(tab.dataset.tab);
         });
     });
 }
@@ -1640,6 +1677,33 @@ document.getElementById('add-user-form').addEventListener('submit', async (e) =>
         loadUsers();
     } catch (err) {
         showToast(err.message, 'error');
+    }
+});
+
+document.getElementById('change-password-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const currentPassword = document.getElementById('current-password').value;
+    const newPassword = document.getElementById('new-password-change').value;
+    const confirmPassword = document.getElementById('confirm-password-change').value;
+
+    if (newPassword.length < 6) return showToast('新密码至少 6 位', 'error');
+    if (newPassword !== confirmPassword) return showToast('两次输入的新密码不一致', 'error');
+    if (newPassword === currentPassword) return showToast('新密码不能与当前密码相同', 'error');
+
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+        await api('/auth/password', {
+            method: 'POST',
+            body: JSON.stringify({ currentPassword, newPassword }),
+        });
+        form.reset();
+        showToast('密码已更新，其他设备的登录会话已失效', 'success');
+    } catch (err) {
+        showToast('修改密码失败: ' + err.message, 'error');
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
     }
 });
 
@@ -1749,13 +1813,18 @@ function renderPagination(containerId, currentPage, total, pageSize, loadFn) {
 function loadAvatarPreview() {
     const preview = document.getElementById('avatar-preview');
     const avatarSrc = safeImageUrl(userProfile?.avatar);
+    preview.replaceChildren();
     if (avatarSrc) {
-        preview.replaceChildren();
         const image = document.createElement('img');
         image.src = avatarSrc;
         image.alt = 'avatar';
         image.referrerPolicy = 'no-referrer';
         preview.append(image);
+    } else {
+        const icon = document.createElement('span');
+        icon.className = 'material-symbols-rounded';
+        icon.textContent = 'person';
+        preview.append(icon);
     }
 }
 
@@ -1790,14 +1859,15 @@ document.getElementById('btn-upload-avatar').addEventListener('click', async () 
     try {
         const res = await fetch('/api/settings/avatar', {
             method: 'POST',
-            headers: { 'Authorization': `Bearer ${token}` },
+            credentials: 'same-origin',
+            headers: { 'X-Requested-With': 'fetch' },
             body: formData,
         });
         if (res.status === 401) handleUnauthorized();
         const data = await readJsonResponse(res);
         if (!res.ok) throw new Error(data.error || `上传失败 (HTTP ${res.status})`);
 
-        userProfile.avatar = data.avatar;
+        userProfile = { ...(userProfile || {}), avatar: data.avatar };
         document.getElementById('btn-upload-avatar').classList.add('hidden');
         showToast('头像上传成功', 'success');
 

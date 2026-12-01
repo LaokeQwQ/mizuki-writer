@@ -246,10 +246,12 @@ npm start
 | `TRUST_PROXY` | 是否信任反向代理并使用代理转发的客户端 IP；`true` 信任一跳，也可填正整数，默认 `false` |
 | `CORS_ORIGIN` | 可选的跨域来源白名单，多个来源用逗号分隔；未设置时不启用 CORS |
 | `ENABLE_HSTS` | HTTPS 反向代理已验证可用时设为 `true`，为浏览器启用 HSTS |
-| `JWT_SECRET` | 登录 JWT 密钥；生产环境必须显式配置，开发环境缺省时仅使用不持久化的临时密钥 |
+| `COOKIE_SECURE` | 可选；留空时自动根据 HTTPS 请求或 `ENABLE_HSTS` 决定会话 Cookie 的 `Secure` 属性 |
+| `JWT_SECRET` | 登录 JWT 密钥（存放在 HttpOnly Cookie）；生产环境必须显式配置，开发环境缺省时仅使用不持久化的临时密钥 |
 | `ADMIN_USERNAME` | 默认管理员用户名 |
 | `ADMIN_PASSWORD_HASH` | 可选的旧单管理员密码哈希迁移值；常规首次初始化请留空 |
 | `BLOG_DIR` | Mizuki 博客项目根目录 |
+| `MAX_PAGE_BACKUPS` | 每个页面资源在 `.admin-backups/pages` 下保留的最新备份数，默认 `20`（范围 `1`–`500`） |
 | `TWIKOO_URL` | Twikoo 服务地址 |
 | `ALLOW_INSECURE_TWIKOO` | 是否允许 HTTP Twikoo 地址，仅建议本地开发使用 |
 | `TWIKOO_PASSWORD` | Twikoo 管理密码 |

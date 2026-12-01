@@ -9,6 +9,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 
 import pool, { initDatabase } from './lib/db.js';
+import { createCsrfMiddleware } from './lib/auth.js';
 import authRoutes, { ensureSetupToken } from './routes/auth.js';
 import postsRoutes from './routes/posts.js';
 import commentsRoutes from './routes/comments.js';
@@ -52,10 +53,25 @@ if (!fs.existsSync(uploadsDir)) {
 
 // 中间件
 const corsOrigin = process.env.CORS_ORIGIN
-  ? process.env.CORS_ORIGIN.split(',').map((origin) => origin.trim()).filter(Boolean)
-  : null;
-if (corsOrigin?.length) {
-  app.use(cors({ origin: corsOrigin, credentials: false }));
+  ? process.env.CORS_ORIGIN.split(',')
+    .map((origin) => origin.trim())
+    .filter((origin) => origin && origin !== '*')
+    .map((origin) => {
+      try {
+        const parsed = new URL(origin);
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.origin : null;
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean)
+  : [];
+if (corsOrigin.length) {
+  app.use(cors({
+    origin: corsOrigin,
+    credentials: true,
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+  }));
 }
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -77,7 +93,8 @@ app.use(express.urlencoded({ extended: true, limit: '10mb', parameterLimit: 1000
 // 静态文件服务
 app.use(express.static(path.join(__dirname, 'public')));
 
-// API 路由
+// API 路由（Cookie 会话下统一校验跨站来源与自定义请求头）
+app.use('/api', createCsrfMiddleware(corsOrigin));
 app.use('/api/auth', authRoutes);
 app.use('/api/posts', postsRoutes);
 app.use('/api/comments', commentsRoutes);

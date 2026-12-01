@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { logAction } from '../lib/logger.js';
@@ -11,6 +12,8 @@ const MAX_MARKDOWN_BYTES = 1_000_000;
 const MAX_COLLECTION_ITEMS = 1_000;
 const MAX_COLLECTION_SOURCE_BYTES = 5 * 1024 * 1024;
 const MAX_FIELD_BYTES = 10_000;
+const DEFAULT_MAX_PAGE_BACKUPS = 20;
+const MAX_ALLOWED_PAGE_BACKUPS = 500;
 const resourceLocks = new Map();
 
 router.use(authMiddleware);
@@ -369,12 +372,80 @@ function writeFileAtomically(filePath, content) {
     }
 }
 
+function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getMaxPageBackups() {
+    const raw = process.env.MAX_PAGE_BACKUPS;
+    if (raw === undefined || raw === '') return DEFAULT_MAX_PAGE_BACKUPS;
+    const trimmed = String(raw).trim();
+    if (!/^\d+$/.test(trimmed)) return DEFAULT_MAX_PAGE_BACKUPS;
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) return DEFAULT_MAX_PAGE_BACKUPS;
+    return Math.min(parsed, MAX_ALLOWED_PAGE_BACKUPS);
+}
+
+function getBackupDir(blogDir) {
+    return path.join(blogDir, '.admin-backups', 'pages');
+}
+
 function backupOriginalFile(blogDir, filePath, resourceId) {
-    const backupDir = path.join(blogDir, '.admin-backups', 'pages');
+    const backupDir = getBackupDir(blogDir);
+    ensureManagedPath(blogDir, backupDir);
     fs.mkdirSync(backupDir, { recursive: true });
-    const backupPath = path.join(backupDir, `${resourceId}-${Date.now()}-${Math.random().toString(16).slice(2)}.bak`);
+    ensureManagedPath(blogDir, backupDir);
+    const backupPath = path.join(backupDir, `${resourceId}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.bak`);
     fs.copyFileSync(filePath, backupPath);
     return backupPath;
+}
+
+function pruneResourceBackups(backupDir, resourceId, maxBackups = getMaxPageBackups(), keepFileName = null) {
+    if (!backupDir || !fs.existsSync(backupDir)) return 0;
+    const limit = Number.isSafeInteger(maxBackups) && maxBackups >= 1
+        ? Math.min(maxBackups, MAX_ALLOWED_PAGE_BACKUPS)
+        : DEFAULT_MAX_PAGE_BACKUPS;
+    const pattern = new RegExp(`^${escapeRegExp(resourceId)}-(\\d+)-[0-9a-f]+\\.bak$`);
+
+    const backups = [];
+    for (const entry of fs.readdirSync(backupDir, { withFileTypes: true })) {
+        const match = pattern.exec(entry.name);
+        if (!match) continue;
+        const fullPath = path.join(backupDir, entry.name);
+        try {
+            const stat = fs.lstatSync(fullPath);
+            if (!stat.isFile()) continue;
+            backups.push({
+                name: entry.name,
+                fullPath,
+                timestamp: Number(match[1]),
+                mtimeMs: stat.mtimeMs,
+            });
+        } catch {
+            // Skip files removed concurrently.
+        }
+    }
+
+    backups.sort((left, right) => {
+        if (keepFileName) {
+            if (left.name === keepFileName && right.name !== keepFileName) return -1;
+            if (right.name === keepFileName && left.name !== keepFileName) return 1;
+        }
+        if (right.timestamp !== left.timestamp) return right.timestamp - left.timestamp;
+        if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
+        return right.name.localeCompare(left.name);
+    });
+
+    let removed = 0;
+    for (const stale of backups.slice(limit)) {
+        try {
+            fs.unlinkSync(stale.fullPath);
+            removed++;
+        } catch (error) {
+            console.warn(`清理旧备份失败 (${stale.name}):`, error.message);
+        }
+    }
+    return removed;
 }
 
 function validateFriendsItems(items) {
@@ -629,6 +700,7 @@ function saveCollectionResource(resource, items, blogDir) {
 
     const backupPath = backupOriginalFile(blogDir, resource.filePath, resource.id);
     writeFileAtomically(resource.filePath, newSource);
+    pruneResourceBackups(getBackupDir(blogDir), resource.id, getMaxPageBackups(), path.basename(backupPath));
     return backupPath;
 }
 
@@ -638,6 +710,9 @@ function saveMarkdownResource(resource, content, blogDir) {
         : null;
     fs.mkdirSync(path.dirname(resource.filePath), { recursive: true });
     writeFileAtomically(resource.filePath, content);
+    if (backupPath) {
+        pruneResourceBackups(getBackupDir(blogDir), resource.id, getMaxPageBackups(), path.basename(backupPath));
+    }
     return backupPath;
 }
 
@@ -755,3 +830,4 @@ router.put('/:id', async (req, res) => {
 });
 
 export default router;
+export { getMaxPageBackups, pruneResourceBackups };
