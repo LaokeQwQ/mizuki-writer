@@ -22,5 +22,21 @@
     "marked": "^18.4.1",
     "multer": "^2.5.0",
     "pg": "^8.23.1"
+  },
+  "overrides": {
+    "multer": {
+      "type-is": "^2.1.0"
+    },
+    "pg": {
+      "pgpass": "^1.0.6"
+    },
+    "pg-types@2": {
+      "postgres-array": "^3.0.4",
+      "postgres-bytea": "^3.0.0",
+      "postgres-date": "^2.1.0"
+    },
+    "argparse@1": {
+      "sprintf-js": "^1.1.3"
+    }
   }
 }

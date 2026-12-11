@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
+import express from 'express';
 import matter from 'gray-matter';
+import multer from 'multer';
+import pg from 'pg';
 
 import {
     AUTH_COOKIE_NAME,
@@ -288,4 +292,125 @@ test('fetchJsonWithTimeout bounds slow response bodies, not just headers', async
     assert.deepEqual(await fetchJsonWithTimeout(`${base}/ok`), { ok: true });
     await assert.rejects(fetchJsonWithTimeout(`${base}/error`), /HTTP 502/);
     await assert.rejects(fetchJsonWithTimeout(`${base}/slow-body`, {}, 200), /超时/);
+});
+
+test('multer works with deduplicated type-is 2.x for multipart, JSON, and malformed Content-Type', async (t) => {
+    const app = express();
+    const upload = multer({ storage: multer.memoryStorage() });
+    app.post('/upload', upload.single('avatar'), (req, res) => {
+        res.json({
+            hasFile: Boolean(req.file),
+            filename: req.file?.originalname ?? null,
+            size: req.file?.size ?? 0,
+            label: req.body?.label ?? null,
+        });
+    });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // Valid multipart/form-data upload
+    const form = new FormData();
+    form.append('label', 'test-avatar');
+    form.append('avatar', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'a.png');
+    const mpRes = await fetch(`${base}/upload`, { method: 'POST', body: form });
+    assert.equal(mpRes.status, 200);
+    assert.deepEqual(await mpRes.json(), {
+        hasFile: true,
+        filename: 'a.png',
+        size: 4,
+        label: 'test-avatar',
+    });
+
+    // Non-multipart request is skipped cleanly by multer
+    const jsonRes = await fetch(`${base}/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"ok":true}',
+    });
+    assert.equal(jsonRes.status, 200);
+    assert.deepEqual(await jsonRes.json(), {
+        hasFile: false,
+        filename: null,
+        size: 0,
+        label: null,
+    });
+
+    // Malformed Content-Type does not crash multer/type-is
+    const badRes = await fetch(`${base}/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': ';;;' },
+        body: 'raw',
+    });
+    assert.equal(badRes.status, 200);
+    assert.deepEqual(await badRes.json(), {
+        hasFile: false,
+        filename: null,
+        size: 0,
+        label: null,
+    });
+});
+
+test('pg type parsers work with upgraded postgres-date, postgres-array, and postgres-bytea', () => {
+    const parseTimestamptz = pg.types.getTypeParser(1184, 'text');
+    const parsedTs = parseTimestamptz('2026-12-12 01:43:24.123456+08');
+    assert.ok(parsedTs instanceof Date);
+    assert.equal(parsedTs.toISOString(), '2026-12-11T17:43:24.123Z');
+    assert.equal(parseTimestamptz('infinity'), Infinity);
+    assert.equal(parseTimestamptz('-infinity'), -Infinity);
+
+    const parseDate = pg.types.getTypeParser(1082, 'text');
+    const parsedDate = parseDate('2024-01-02');
+    assert.ok(parsedDate instanceof Date);
+    assert.equal(parsedDate.getFullYear(), 2024);
+    assert.equal(parsedDate.getMonth(), 0);
+    assert.equal(parsedDate.getDate(), 2);
+
+    const parseIntArray = pg.types.getTypeParser(1007, 'text');
+    assert.deepEqual(parseIntArray('{}'), []);
+    assert.deepEqual(parseIntArray('{1,NULL,3}'), [1, null, 3]);
+    assert.deepEqual(parseIntArray('{{1,2},{3,4}}'), [[1, 2], [3, 4]]);
+
+    const parseBoolArray = pg.types.getTypeParser(1000, 'text');
+    assert.deepEqual(parseBoolArray('{t,f,NULL}'), [true, false, null]);
+
+    const parseBytea = pg.types.getTypeParser(17, 'text');
+    assert.deepEqual(parseBytea('\\xdeadbeef'), Buffer.from([0xde, 0xad, 0xbe, 0xef]));
+    assert.deepEqual(parseBytea('a\\000b'), Buffer.from([0x61, 0x00, 0x62]));
+
+    const parseByteaArray = pg.types.getTypeParser(1001, 'text');
+    assert.deepEqual(parseByteaArray('{"\\\\x0102",NULL}'), [Buffer.from([0x01, 0x02]), null]);
+});
+
+test('pgpass 1.0.6 reads matching entries without split2', async () => {
+    const require = createRequire(import.meta.url);
+    const pgpass = require('pgpass');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mizuki-pgpass-'));
+    const passFile = path.join(dir, '.pgpass');
+    const prevPgPassFile = process.env.PGPASSFILE;
+    const prevPgPassword = process.env.PGPASSWORD;
+    try {
+        fs.writeFileSync(passFile, 'localhost:5432:mizuki_admin:mizuki_write:s3cr\\:et\n', { mode: 0o600 });
+        process.env.PGPASSFILE = passFile;
+        delete process.env.PGPASSWORD;
+
+        const matched = await new Promise((resolve) => {
+            pgpass({ host: 'localhost', port: 5432, database: 'mizuki_admin', user: 'mizuki_write' }, resolve);
+        });
+        assert.equal(matched, 's3cr:et');
+
+        const unmatched = await new Promise((resolve) => {
+            pgpass({ host: 'localhost', port: 5432, database: 'other_db', user: 'mizuki_write' }, resolve);
+        });
+        assert.equal(unmatched, undefined);
+    } finally {
+        if (prevPgPassFile === undefined) delete process.env.PGPASSFILE; else process.env.PGPASSFILE = prevPgPassFile;
+        if (prevPgPassword === undefined) delete process.env.PGPASSWORD; else process.env.PGPASSWORD = prevPgPassword;
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
