@@ -27,13 +27,12 @@
     "multer": {
       "type-is": "^2.1.0"
     },
-    "pg": {
-      "pgpass": "^1.0.6"
+    "proxy-addr": {
+      "ipaddr.js": "^2.5.0"
     },
-    "pg-types@2": {
-      "postgres-array": "^3.0.4",
-      "postgres-bytea": "^3.0.0",
-      "postgres-date": "^2.1.0"
+    "pg": {
+      "pg-types": "^4.1.0",
+      "pgpass": "^1.0.6"
     },
     "argparse@1": {
       "sprintf-js": "^1.1.3"

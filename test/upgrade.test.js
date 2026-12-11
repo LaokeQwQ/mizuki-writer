@@ -26,6 +26,7 @@ import { parseArrayLiteral } from '../lib/safe-literal.js';
 import { renderSafeMarkdown } from '../lib/markdown.js';
 import { getMaxPageBackups, pruneResourceBackups } from '../routes/pages.js';
 import { detectImageType } from '../routes/settings.js';
+import { getClientIp } from '../lib/http.js';
 
 test('front matter parsing does not grow gray-matter\'s global cache', () => {
     const before = Object.keys(matter.cache).length;
@@ -356,21 +357,47 @@ test('multer works with deduplicated type-is 2.x for multipart, JSON, and malfor
     });
 });
 
-test('pg type parsers work with upgraded postgres-date, postgres-array, and postgres-bytea', () => {
-    const parseTimestamptz = pg.types.getTypeParser(1184, 'text');
-    const parsedTs = parseTimestamptz('2026-12-12 01:43:24.123456+08');
-    assert.ok(parsedTs instanceof Date);
-    assert.equal(parsedTs.toISOString(), '2026-12-11T17:43:24.123Z');
+test('pg 8 integrates cleanly with pg-types 4.1.0 and its aligned parsers', () => {
+    const { builtins } = pg.types;
+
+    // Schema types used by mizuki-writer (users, login_history, operation_logs)
+    const result = new pg.Result();
+    result.addFields([
+        { name: 'id', dataTypeID: builtins.INT4, format: 'text' },
+        { name: 'cnt', dataTypeID: builtins.INT8, format: 'text' },
+        { name: 'username', dataTypeID: builtins.VARCHAR, format: 'text' },
+        { name: 'detail', dataTypeID: builtins.TEXT, format: 'text' },
+        { name: 'success', dataTypeID: builtins.BOOL, format: 'text' },
+        { name: 'created_at', dataTypeID: builtins.TIMESTAMPTZ, format: 'text' },
+    ]);
+    const parsedRow = result.parseRow([
+        '42',
+        '128',
+        'admin',
+        '登录成功',
+        't',
+        '2026-12-12 01:43:24.123456+08',
+    ]);
+    assert.equal(parsedRow.id, 42);
+    assert.equal(parsedRow.cnt, '128');
+    assert.equal(parsedRow.username, 'admin');
+    assert.equal(parsedRow.detail, '登录成功');
+    assert.equal(parsedRow.success, true);
+    assert.ok(parsedRow.created_at instanceof Date);
+    assert.equal(parsedRow.created_at.toISOString(), '2026-12-11T17:43:24.123Z');
+
+    // Timestamptz / Timestamp / Date (pg-types v4 returns DATE as raw YYYY-MM-DD string)
+    const parseTimestamptz = pg.types.getTypeParser(builtins.TIMESTAMPTZ, 'text');
     assert.equal(parseTimestamptz('infinity'), Infinity);
     assert.equal(parseTimestamptz('-infinity'), -Infinity);
 
-    const parseDate = pg.types.getTypeParser(1082, 'text');
-    const parsedDate = parseDate('2024-01-02');
-    assert.ok(parsedDate instanceof Date);
-    assert.equal(parsedDate.getFullYear(), 2024);
-    assert.equal(parsedDate.getMonth(), 0);
-    assert.equal(parsedDate.getDate(), 2);
+    const parseTimestamp = pg.types.getTypeParser(builtins.TIMESTAMP, 'text');
+    assert.equal(parseTimestamp('2024-01-02 03:04:05.5').toISOString(), '2024-01-02T03:04:05.500Z');
 
+    const parseDate = pg.types.getTypeParser(builtins.DATE, 'text');
+    assert.equal(parseDate('2024-01-02'), '2024-01-02');
+
+    // Arrays, bytea, JSON, ranges, and intervals (postgres-array 3.x, postgres-bytea 3.x, postgres-interval 3.x)
     const parseIntArray = pg.types.getTypeParser(1007, 'text');
     assert.deepEqual(parseIntArray('{}'), []);
     assert.deepEqual(parseIntArray('{1,NULL,3}'), [1, null, 3]);
@@ -379,12 +406,111 @@ test('pg type parsers work with upgraded postgres-date, postgres-array, and post
     const parseBoolArray = pg.types.getTypeParser(1000, 'text');
     assert.deepEqual(parseBoolArray('{t,f,NULL}'), [true, false, null]);
 
-    const parseBytea = pg.types.getTypeParser(17, 'text');
+    const parseBytea = pg.types.getTypeParser(builtins.BYTEA, 'text');
     assert.deepEqual(parseBytea('\\xdeadbeef'), Buffer.from([0xde, 0xad, 0xbe, 0xef]));
     assert.deepEqual(parseBytea('a\\000b'), Buffer.from([0x61, 0x00, 0x62]));
 
     const parseByteaArray = pg.types.getTypeParser(1001, 'text');
     assert.deepEqual(parseByteaArray('{"\\\\x0102",NULL}'), [Buffer.from([0x01, 0x02]), null]);
+
+    const parseInterval = pg.types.getTypeParser(builtins.INTERVAL, 'text');
+    const interval = parseInterval('1 year 2 mons 3 days 04:05:06.789');
+    assert.equal(interval.years, 1);
+    assert.equal(interval.months, 2);
+    assert.equal(interval.days, 3);
+    assert.equal(interval.hours, 4);
+    assert.equal(interval.minutes, 5);
+    assert.equal(interval.seconds, 6);
+    assert.equal(interval.milliseconds, 789);
+    assert.equal(interval.toISOString(), 'P1Y2M3DT4H5M6.789S');
+
+    const parseIntervalArray = pg.types.getTypeParser(1187, 'text');
+    const intervals = parseIntervalArray('{"01:02:03",NULL}');
+    assert.equal(intervals.length, 2);
+    assert.equal(intervals[0].toISOStringShort(), 'PT1H2M3S');
+    assert.equal(intervals[1], null);
+
+    const parseJsonb = pg.types.getTypeParser(builtins.JSONB, 'text');
+    assert.deepEqual(parseJsonb('{"role":"admin"}'), { role: 'admin' });
+
+    const parseInt4Range = pg.types.getTypeParser(builtins.INT4RANGE, 'text');
+    const range = parseInt4Range('[1,10)');
+    assert.equal(range.lower, 1);
+    assert.equal(range.upper, 10);
+    assert.equal(range.isLowerBoundClosed(), true);
+    assert.equal(range.isUpperBoundClosed(), false);
+
+    // Binary parsers and TypeOverrides integration
+    const parseInt4Bin = pg.types.getTypeParser(builtins.INT4, 'binary');
+    assert.equal(parseInt4Bin(Buffer.from([0x00, 0x00, 0x01, 0x00])), 256);
+
+    const overrides = new pg.TypeOverrides();
+    overrides.setTypeParser(builtins.INT8, (val) => BigInt(val));
+    assert.equal(overrides.getTypeParser(builtins.INT8, 'text')('9007199254740993'), 9007199254740993n);
+    assert.equal(pg.types.getTypeParser(builtins.INT8, 'text')('9007199254740993'), '9007199254740993');
+});
+
+test('proxy-addr and Express trust proxy work cleanly with upgraded ipaddr.js 2.5.0', async (t) => {
+    const require = createRequire(import.meta.url);
+    const proxyaddr = require('proxy-addr');
+
+    const trustLoopback = proxyaddr.compile('loopback');
+    assert.equal(trustLoopback('127.0.0.1', 0), true);
+    assert.equal(trustLoopback('::1', 0), true);
+    assert.equal(trustLoopback('::ffff:127.0.0.1', 0), true);
+    assert.equal(trustLoopback('10.0.0.1', 0), false);
+    assert.equal(trustLoopback('invalid', 0), false);
+
+    const trustMask = proxyaddr.compile('192.168.1.0/255.255.255.0');
+    assert.equal(trustMask('192.168.1.42', 0), true);
+    assert.equal(trustMask('192.168.2.1', 0), false);
+
+    // Cross-family mapped subnet protections remain intact
+    const trustMapped = proxyaddr.compile('::ffff:10.0.0.0/104');
+    assert.equal(trustMapped('10.1.2.3', 0), true);
+    assert.equal(trustMapped('::ffff:10.1.2.3', 0), true);
+    assert.equal(trustMapped('2001:db8::1', 0), false);
+
+    const trustV6 = proxyaddr.compile('2001:db8::/32');
+    assert.equal(trustV6('2001:db8::1', 0), true);
+    assert.equal(trustV6('10.0.0.1', 0), false);
+    assert.equal(trustV6('::ffff:10.0.0.1', 0), false);
+
+    assert.throws(() => proxyaddr.compile('not-an-ip'), TypeError);
+    assert.throws(() => proxyaddr.compile('10.0.0.1/33'), TypeError);
+
+    // End-to-end Express trust proxy check with loopback and hop-count modes
+    const app = express();
+    app.set('trust proxy', 'loopback');
+    app.get('/ip', (req, res) => {
+        res.json({ ip: getClientIp(req), ips: req.ips });
+    });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const v4Res = await fetch(`${base}/ip`, {
+        headers: { 'X-Forwarded-For': '203.0.113.9, 127.0.0.1' },
+    });
+    assert.equal(v4Res.status, 200);
+    assert.deepEqual(await v4Res.json(), {
+        ip: '203.0.113.9',
+        ips: ['203.0.113.9', '127.0.0.1'],
+    });
+
+    const v6Res = await fetch(`${base}/ip`, {
+        headers: { 'X-Forwarded-For': '2001:db8::42' },
+    });
+    assert.equal(v6Res.status, 200);
+    assert.deepEqual(await v6Res.json(), {
+        ip: '2001:db8::42',
+        ips: ['2001:db8::42'],
+    });
 });
 
 test('pgpass 1.0.6 reads matching entries without split2', async () => {
@@ -413,4 +539,14 @@ test('pgpass 1.0.6 reads matching entries without split2', async () => {
         if (prevPgPassword === undefined) delete process.env.PGPASSWORD; else process.env.PGPASSWORD = prevPgPassword;
         fs.rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('argparse 1.x formats help output with upgraded sprintf-js 1.1.3', () => {
+    const require = createRequire(import.meta.url);
+    const { ArgumentParser } = require('argparse');
+    const parser = new ArgumentParser({ prog: 'mizuki-test', addHelp: false });
+    parser.addArgument(['-c', '--compact'], { action: 'storeTrue', help: 'compact output' });
+    const parsed = parser.parseArgs(['--compact']);
+    assert.equal(parsed.compact, true);
+    assert.match(parser.formatHelp(), /usage: mizuki-test/);
 });
