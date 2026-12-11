@@ -104,11 +104,11 @@ Mizuki 本身是一个偏静态站点的博客主题，而内容往往分散在�
 
 - Node.js 20+
 - Express 5
-- PostgreSQL
+- PostgreSQL（`postgres`）
 - JWT
 - bcryptjs
 - Multer
-- gray-matter
+- yaml
 - marked
 
 ### 前端
@@ -135,7 +135,7 @@ Mizuki 本身是一个偏静态站点的博客主题，而内容往往分散在�
 
 - 读取 `BLOG_DIR/src/content/posts`
 - 递归收集 `.md` / `.mdx`
-- 用 `gray-matter` 解析 frontmatter
+- 用 `yaml` 解析 frontmatter
 - 保存时重新写回 Markdown 文件
 
 ### 页面管理原理

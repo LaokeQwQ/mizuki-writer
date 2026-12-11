@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import matter from 'gray-matter';
+import cors from 'cors';
+import express from 'express';
+import multer from 'multer';
 
 import {
     AUTH_COOKIE_NAME,
@@ -16,24 +19,26 @@ import {
     isSecureCookie,
     parseCookies,
 } from '../lib/auth.js';
+import { createDbPool, initDatabase } from '../lib/db.js';
 import { parseFrontmatter, stringifyFrontmatter } from '../lib/frontmatter.js';
 import { fetchJsonWithTimeout } from '../lib/fetch.js';
 import { parseArrayLiteral } from '../lib/safe-literal.js';
 import { renderSafeMarkdown } from '../lib/markdown.js';
 import { getMaxPageBackups, pruneResourceBackups } from '../routes/pages.js';
-import { detectImageType } from '../routes/settings.js';
+import { AVATAR_UPLOAD_LIMITS, detectImageType } from '../routes/settings.js';
 
-test('front matter parsing does not grow gray-matter\'s global cache', () => {
-    const before = Object.keys(matter.cache).length;
-    for (let i = 0; i < 5; i++) {
-        const { data, content } = parseFrontmatter(`---\ntitle: Post ${i}\n---\nBody ${i}\n`);
-        assert.equal(data.title, `Post ${i}`);
-        assert.equal(content.trim(), `Body ${i}`);
-    }
-    assert.equal(Object.keys(matter.cache).length, before);
+test('front matter parsing is stateless and returns independent objects', () => {
+    const first = parseFrontmatter('---\ntitle: Same\ntags:\n  - a\n---\nBody\n');
+    first.data.title = 'Mutated';
+    first.data.tags.push('b');
+
+    const second = parseFrontmatter('---\ntitle: Same\ntags:\n  - a\n---\nBody\n');
+    assert.equal(second.data.title, 'Same');
+    assert.deepEqual(second.data.tags, ['a']);
+    assert.equal(second.content.trim(), 'Body');
 });
 
-test('front matter disables gray-matter JavaScript eval engine', () => {
+test('front matter rejects JavaScript and unknown engines and blocks unsafe YAML constructs', () => {
     assert.throws(
         () => parseFrontmatter('---js\n{ title: (function(){ throw new Error("should not run"); })() }\n---\nBody\n'),
         /不支持 JavaScript frontmatter/,
@@ -42,15 +47,73 @@ test('front matter disables gray-matter JavaScript eval engine', () => {
         () => parseFrontmatter('---javascript\n{ title: "x" }\n---\nBody\n'),
         /不支持 JavaScript frontmatter/,
     );
+    assert.throws(
+        () => parseFrontmatter('---js\nunclosed'),
+        /不支持 JavaScript frontmatter/,
+    );
+    assert.throws(
+        () => parseFrontmatter('---coffee\ntitle: x\n---\nBody\n'),
+        /不支持 coffee frontmatter/,
+    );
+
+    // Strip prototype-pollution keys from YAML and JSON front matter.
+    const yamlPolluted = parseFrontmatter('---\ntitle: Safe\n__proto__:\n  polluted: true\nconstructor:\n  bad: 1\n---\nBody\n');
+    assert.equal(yamlPolluted.data.title, 'Safe');
+    assert.equal(Object.prototype.hasOwnProperty.call(yamlPolluted.data, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(yamlPolluted.data, 'constructor'), false);
+    assert.equal(({}).polluted, undefined);
+
+    const jsonPolluted = parseFrontmatter('---json\n{"title":"JsonSafe","__proto__":{"polluted":true}}\n---\nBody\n');
+    assert.equal(jsonPolluted.data.title, 'JsonSafe');
+    assert.equal(({}).polluted, undefined);
+
+    // Reject YAML alias expansion bombs (maxAliasCount: 100).
+    const bomb = [
+        '---',
+        'a: &a ["x", "x", "x", "x", "x"]',
+        'b: &b [*a, *a, *a, *a, *a]',
+        'c: &c [*b, *b, *b, *b, *b]',
+        'd: [*c, *c, *c, *c, *c]',
+        '---',
+        'Body',
+    ].join('\n');
+    assert.throws(() => parseFrontmatter(bomb));
+
+    // YAML merge keys (<<) are disabled to prevent merge-key expansion DoS.
+    const merged = parseFrontmatter('---\nbase: &base\n  a: 1\nderived:\n  <<: *base\n  b: 2\n---\nBody\n');
+    assert.equal(merged.data.derived.a, undefined);
+    assert.equal(merged.data.derived.b, 2);
 });
 
-test('front matter round-trips through stringify and preserves YYYY-MM-DD dates', () => {
+test('front matter handles BOM, CRLF, empty blocks, and round-trips YYYY-MM-DD dates safely', () => {
+    assert.deepEqual(parseFrontmatter('\uFEFF---\r\ntitle: BOM\r\n---\r\nCRLF\r\n'), {
+        data: { title: 'BOM' },
+        content: 'CRLF\r\n',
+    });
+    assert.deepEqual(parseFrontmatter('---\n---\nEmpty\n'), {
+        data: {},
+        content: 'Empty\n',
+    });
+    assert.deepEqual(parseFrontmatter('---\ntitle: EOF\n---'), {
+        data: { title: 'EOF' },
+        content: '',
+    });
+    assert.deepEqual(parseFrontmatter('No front matter\n'), {
+        data: {},
+        content: 'No front matter\n',
+    });
+    assert.deepEqual(parseFrontmatter('---\ntitle: Unclosed\nBody\n'), {
+        data: {},
+        content: '---\ntitle: Unclosed\nBody\n',
+    });
+
     const output = stringifyFrontmatter('Hello\n', {
         title: 'T',
         published: new Date('2024-01-02T00:00:00.000Z'),
         updated: new Date('2024-03-04T00:00:00.000Z'),
         precise: new Date('2024-01-02T10:30:00.000Z'),
         note: '2024-01-02T00:00:00.000Z',
+        dateStr: '2024-01-02',
         description: 'line1\npublished: 2024-01-02T00:00:00.000Z',
         tags: ['a', 'b'],
         draft: false,
@@ -59,6 +122,7 @@ test('front matter round-trips through stringify and preserves YYYY-MM-DD dates'
     assert.match(output, /^updated: 2024-03-04$/m);
     assert.match(output, /^precise: 2024-01-02T10:30:00\.000Z$/m);
     assert.match(output, /note: '2024-01-02T00:00:00\.000Z'/);
+    assert.match(output, /dateStr: '2024-01-02'/);
 
     const { data, content } = parseFrontmatter(output);
     assert.ok(data.published instanceof Date);
@@ -67,6 +131,7 @@ test('front matter round-trips through stringify and preserves YYYY-MM-DD dates'
     assert.equal(data.updated.toISOString(), '2024-03-04T00:00:00.000Z');
     assert.equal(data.precise.toISOString(), '2024-01-02T10:30:00.000Z');
     assert.equal(data.note, '2024-01-02T00:00:00.000Z');
+    assert.equal(data.dateStr, '2024-01-02');
     assert.equal(data.description, 'line1\npublished: 2024-01-02T00:00:00.000Z');
     assert.deepEqual(data.tags, ['a', 'b']);
     assert.equal(data.draft, false);
@@ -288,4 +353,450 @@ test('fetchJsonWithTimeout bounds slow response bodies, not just headers', async
     assert.deepEqual(await fetchJsonWithTimeout(`${base}/ok`), { ok: true });
     await assert.rejects(fetchJsonWithTimeout(`${base}/error`), /HTTP 502/);
     await assert.rejects(fetchJsonWithTimeout(`${base}/slow-body`, {}, 200), /超时/);
+});
+
+function pgMessage(type, payload) {
+    const header = Buffer.alloc(5);
+    header[0] = type.charCodeAt(0);
+    header.writeInt32BE(payload.length + 4, 1);
+    return Buffer.concat([header, payload]);
+}
+
+function pgAuthOk() {
+    const body = Buffer.alloc(4);
+    body.writeInt32BE(0, 0);
+    return pgMessage('R', body);
+}
+
+function pgParameterStatus(key, value) {
+    return pgMessage('S', Buffer.concat([Buffer.from(`${key}\0`, 'utf8'), Buffer.from(`${value}\0`, 'utf8')]));
+}
+
+function pgReadyForQuery(status = 'I') {
+    return pgMessage('Z', Buffer.from(status, 'ascii'));
+}
+
+function pgRowDescription(columns) {
+    const parts = [Buffer.alloc(2)];
+    parts[0].writeInt16BE(columns.length, 0);
+    for (const col of columns) {
+        const meta = Buffer.alloc(18);
+        meta.writeInt32BE(0, 0); // table oid
+        meta.writeInt16BE(0, 4); // column attr
+        meta.writeInt32BE(col.oid, 6); // type oid
+        meta.writeInt16BE(-1, 10); // type size
+        meta.writeInt32BE(-1, 12); // type mod
+        meta.writeInt16BE(0, 16); // text format
+        parts.push(Buffer.from(`${col.name}\0`, 'utf8'), meta);
+    }
+    return pgMessage('T', Buffer.concat(parts));
+}
+
+function pgParameterDescription(oids) {
+    const body = Buffer.alloc(2 + oids.length * 4);
+    body.writeInt16BE(oids.length, 0);
+    for (let i = 0; i < oids.length; i++) {
+        body.writeInt32BE(oids[i], 2 + i * 4);
+    }
+    return pgMessage('t', body);
+}
+
+function pgDataRow(values, formats = [], oids = []) {
+    const parts = [Buffer.alloc(2)];
+    parts[0].writeInt16BE(values.length, 0);
+    for (let i = 0; i < values.length; i++) {
+        const val = values[i];
+        if (val === null || val === undefined) {
+            const len = Buffer.alloc(4);
+            len.writeInt32BE(-1, 0);
+            parts.push(len);
+        } else {
+            const fmt = formats.length === 1 ? formats[0] : (formats[i] ?? 0);
+            let buf;
+            if (fmt === 1 && oids[i] === 23) {
+                buf = Buffer.alloc(4);
+                buf.writeInt32BE(Number(val), 0);
+            } else {
+                buf = Buffer.from(String(val), 'utf8');
+            }
+            const len = Buffer.alloc(4);
+            len.writeInt32BE(buf.length, 0);
+            parts.push(len, buf);
+        }
+    }
+    return pgMessage('D', Buffer.concat(parts));
+}
+
+function pgCommandComplete(tag) {
+    return pgMessage('C', Buffer.from(`${tag}\0`, 'utf8'));
+}
+
+function pgErrorResponse(code, message) {
+    return pgMessage('E', Buffer.concat([
+        Buffer.from('SERROR\0', 'utf8'),
+        Buffer.from(`C${code}\0`, 'utf8'),
+        Buffer.from(`M${message}\0`, 'utf8'),
+        Buffer.from('\0', 'utf8'),
+    ]));
+}
+
+function startMockPostgresServer(t) {
+    const executed = [];
+    const server = net.createServer((socket) => {
+        let startupDone = false;
+        let buffer = Buffer.alloc(0);
+        let txStatus = 'I';
+        let parsedSql = '';
+        let boundParams = [];
+        let resultFormats = [];
+
+        const respondForSql = (sql, params, extended) => {
+            const normalized = sql.trim();
+            executed.push({ sql: normalized, params: [...params] });
+
+            if (/^BEGIN$/i.test(normalized)) {
+                txStatus = 'T';
+                return pgCommandComplete('BEGIN');
+            }
+            if (/^COMMIT$/i.test(normalized)) {
+                txStatus = 'I';
+                return pgCommandComplete('COMMIT');
+            }
+            if (/^ROLLBACK$/i.test(normalized)) {
+                txStatus = 'I';
+                return pgCommandComplete('ROLLBACK');
+            }
+            if (/^CREATE TABLE|^ALTER TABLE|^CREATE INDEX/i.test(normalized)) {
+                return pgCommandComplete(normalized.split(/\s+/).slice(0, 2).join(' ').toUpperCase());
+            }
+            if (/^SELECT COUNT\(\*\) as cnt FROM users$/i.test(normalized)) {
+                return Buffer.concat([
+                    pgRowDescription([{ name: 'cnt', oid: 20 }]),
+                    pgDataRow(['0']),
+                    pgCommandComplete('SELECT 1'),
+                ]);
+            }
+            if (/^SELECT role FROM users WHERE username = \$1 FOR UPDATE$/i.test(normalized)) {
+                return Buffer.concat([
+                    ...(extended ? [] : [pgRowDescription([{ name: 'role', oid: 25 }])]),
+                    pgDataRow(['editor'], extended ? resultFormats : [], [25]),
+                    pgCommandComplete('SELECT 1'),
+                ]);
+            }
+            if (/^DELETE FROM users WHERE username = \$1$/i.test(normalized)) {
+                return pgCommandComplete('DELETE 1');
+            }
+            if (/^UPDATE users SET password_hash = \$1, token_version = token_version \+ 1 WHERE username = \$2 RETURNING token_version$/i.test(normalized)) {
+                return Buffer.concat([
+                    ...(extended ? [] : [pgRowDescription([{ name: 'token_version', oid: 23 }])]),
+                    pgDataRow([1], extended ? resultFormats : [], [23]),
+                    pgCommandComplete('UPDATE 1'),
+                ]);
+            }
+            if (/^INSERT INTO users/i.test(normalized) && params[0] === 'duplicate') {
+                txStatus = 'E';
+                return pgErrorResponse('23505', 'duplicate key value violates unique constraint');
+            }
+            return pgCommandComplete('SELECT 0');
+        };
+
+        const describeForSql = (sql, kind) => {
+            const normalized = sql.trim();
+            const paramMatches = normalized.match(/\$\d+/g) || [];
+            const maxParam = paramMatches.reduce((max, token) => Math.max(max, Number(token.slice(1))), 0);
+            const paramOids = Array.from({ length: maxParam }, () => 25);
+            const prefix = kind === 'S' ? [pgParameterDescription(paramOids)] : [];
+
+            if (/^SELECT role FROM users WHERE username = \$1 FOR UPDATE$/i.test(normalized)) {
+                return Buffer.concat([...prefix, pgRowDescription([{ name: 'role', oid: 25 }])]);
+            }
+            if (/^UPDATE users SET password_hash = \$1, token_version = token_version \+ 1 WHERE username = \$2 RETURNING token_version$/i.test(normalized)) {
+                return Buffer.concat([...prefix, pgRowDescription([{ name: 'token_version', oid: 23 }])]);
+            }
+            return Buffer.concat([...prefix, pgMessage('n', Buffer.alloc(0))]);
+        };
+
+        socket.on('data', (chunk) => {
+            buffer = Buffer.concat([buffer, chunk]);
+            if (!startupDone) {
+                if (buffer.length < 4) return;
+                const len = buffer.readInt32BE(0);
+                if (buffer.length < len) return;
+                buffer = buffer.subarray(len);
+                startupDone = true;
+                socket.write(Buffer.concat([
+                    pgAuthOk(),
+                    pgParameterStatus('server_version', '17.0'),
+                    pgParameterStatus('client_encoding', 'UTF8'),
+                    pgReadyForQuery('I'),
+                ]));
+            }
+
+            while (buffer.length >= 5) {
+                const type = String.fromCharCode(buffer[0]);
+                const len = buffer.readInt32BE(1);
+                if (buffer.length < len + 1) return;
+                const body = buffer.subarray(5, len + 1);
+                buffer = buffer.subarray(len + 1);
+
+                if (type === 'X') {
+                    socket.end();
+                    return;
+                }
+                if (type === 'Q') {
+                    const sql = body.toString('utf8').replace(/\0+$/, '');
+                    socket.write(Buffer.concat([
+                        respondForSql(sql, [], false),
+                        pgReadyForQuery(txStatus),
+                    ]));
+                } else if (type === 'P') {
+                    const firstNull = body.indexOf(0);
+                    const secondNull = body.indexOf(0, firstNull + 1);
+                    parsedSql = body.subarray(firstNull + 1, secondNull).toString('utf8');
+                    socket.write(pgMessage('1', Buffer.alloc(0)));
+                } else if (type === 'D') {
+                    const kind = String.fromCharCode(body[0]);
+                    socket.write(describeForSql(parsedSql, kind));
+                } else if (type === 'B') {
+                    let offset = body.indexOf(0) + 1; // portal
+                    offset = body.indexOf(0, offset) + 1; // statement
+                    const fmtCount = body.readInt16BE(offset);
+                    offset += 2 + fmtCount * 2;
+                    const paramCount = body.readInt16BE(offset);
+                    offset += 2;
+                    boundParams = [];
+                    for (let i = 0; i < paramCount; i++) {
+                        const pLen = body.readInt32BE(offset);
+                        offset += 4;
+                        if (pLen === -1) {
+                            boundParams.push(null);
+                        } else {
+                            boundParams.push(body.subarray(offset, offset + pLen).toString('utf8'));
+                            offset += pLen;
+                        }
+                    }
+                    const resFmtCount = body.readInt16BE(offset);
+                    offset += 2;
+                    resultFormats = [];
+                    for (let i = 0; i < resFmtCount; i++) {
+                        resultFormats.push(body.readInt16BE(offset));
+                        offset += 2;
+                    }
+                    socket.write(pgMessage('2', Buffer.alloc(0)));
+                } else if (type === 'E') {
+                    socket.write(respondForSql(parsedSql, boundParams, true));
+                } else if (type === 'S') {
+                    socket.write(pgReadyForQuery(txStatus));
+                }
+            }
+        });
+    });
+
+    return new Promise((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+            t.after(() => server.close());
+            resolve({ port: server.address().port, executed });
+        });
+    });
+}
+
+test('db pool rejects NUL bytes in config/env and supports initDatabase, parameterized queries, and transactions', async (t) => {
+    assert.throws(
+        () => createDbPool({ database: 'mizuki\0search_path=evil' }),
+        /不能包含 NUL 字节/,
+    );
+    assert.throws(
+        () => createDbPool({ username: 'admin\0extra' }),
+        /不能包含 NUL 字节/,
+    );
+    assert.throws(
+        () => createDbPool({ host: '127.0.0.1\0bad' }),
+        /不能包含 NUL 字节/,
+    );
+    assert.throws(
+        () => createDbPool({}, { PGAPPNAME: 'app\0options=-c' }),
+        /不能包含 NUL 字节/,
+    );
+
+    const mock = await startMockPostgresServer(t);
+    const testPool = createDbPool({
+        host: '127.0.0.1',
+        port: mock.port,
+        database: 'mizuki_test',
+        username: 'tester',
+        password: '',
+        ssl: false,
+        fetch_types: false,
+    });
+    t.after(() => testPool.end());
+
+    await initDatabase(testPool);
+    assert.ok(mock.executed.some((entry) => entry.sql.startsWith('CREATE TABLE IF NOT EXISTS users')));
+    assert.ok(mock.executed.some((entry) => entry.sql.startsWith('CREATE INDEX IF NOT EXISTS idx_operation_logs_created')));
+
+    const countResult = await testPool.query('SELECT COUNT(*) as cnt FROM users');
+    assert.equal(countResult.rows[0].cnt, '0');
+    assert.equal(countResult.rowCount, 1);
+
+    const client = await testPool.connect();
+    try {
+        await client.query('BEGIN');
+        const target = await client.query('SELECT role FROM users WHERE username = $1 FOR UPDATE', ['alice']);
+        assert.equal(target.rowCount, 1);
+        assert.equal(target.rows[0].role, 'editor');
+        const del = await client.query('DELETE FROM users WHERE username = $1', ['alice']);
+        assert.equal(del.rowCount, 1);
+        await client.query('COMMIT');
+    } finally {
+        client.release();
+    }
+
+    const updated = await testPool.query(
+        'UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE username = $2 RETURNING token_version',
+        ['hash', 'alice'],
+    );
+    assert.equal(updated.rowCount, 1);
+    assert.equal(updated.rows[0].token_version, 1);
+
+    const rbClient = await testPool.connect();
+    try {
+        await rbClient.query('BEGIN');
+        await assert.rejects(
+            rbClient.query('INSERT INTO users (username, nickname, password_hash, role) VALUES ($1, $2, $3, $4)', ['duplicate', 'dup', 'h', 'admin']),
+            (err) => err?.code === '23505',
+        );
+        await rbClient.query('ROLLBACK');
+    } finally {
+        rbClient.release();
+    }
+
+    const txSqls = mock.executed.map((entry) => entry.sql);
+    assert.ok(txSqls.includes('BEGIN'));
+    assert.ok(txSqls.includes('COMMIT'));
+    assert.ok(txSqls.includes('ROLLBACK'));
+});
+
+test('avatar multer limits reject deeply nested fields and oversized array indices while allowing normal uploads', async (t) => {
+    const app = express();
+    const upload = multer({ storage: multer.memoryStorage(), limits: AVATAR_UPLOAD_LIMITS });
+    app.post('/upload', upload.single('avatar'), (req, res) => {
+        res.json({
+            ok: true,
+            note: req.body?.note ?? null,
+            filename: req.file?.originalname ?? null,
+            size: req.file?.size ?? 0,
+        });
+    });
+    app.use((err, req, res, _next) => {
+        res.status(400).json({ code: err?.code || 'ERROR' });
+    });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const sendField = async (fieldName) => {
+        const boundary = '----MizukiTestBoundary';
+        const body = [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="${fieldName}"`,
+            '',
+            'value',
+            `--${boundary}--`,
+            '',
+        ].join('\r\n');
+        const res = await fetch(`${base}/upload`, {
+            method: 'POST',
+            headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+            body,
+        });
+        return { status: res.status, data: await res.json() };
+    };
+
+    const nested = await sendField('a[b][c][d][e][f][g]');
+    assert.equal(nested.status, 400);
+    assert.equal(nested.data.code, 'LIMIT_FIELD_NESTING');
+
+    const hugeIndex = await sendField('items[4294967294]');
+    assert.equal(hugeIndex.status, 400);
+    assert.equal(hugeIndex.data.code, 'LIMIT_FIELD_ARRAY_INDEX');
+
+    // Valid multipart upload works with deduplicated type-is@2.1.0 + mime-types@3.0.2.
+    const form = new FormData();
+    form.append('note', 'ok');
+    form.append('avatar', new Blob([Buffer.from([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'avatar.png');
+    const validRes = await fetch(`${base}/upload`, { method: 'POST', body: form });
+    assert.equal(validRes.status, 200);
+    assert.deepEqual(await validRes.json(), { ok: true, note: 'ok', filename: 'avatar.png', size: 4 });
+
+    // Malformed Content-Type does not crash multer / type-is@2.1.0.
+    const malformedRes = await fetch(`${base}/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'invalid!!!' },
+        body: 'raw',
+    });
+    assert.equal(malformedRes.status, 200);
+});
+
+test('express 5, proxy-addr + ipaddr.js@2.5.0, cors, and wildcard routes work end-to-end', async (t) => {
+    const app = express();
+    app.set('trust proxy', 'loopback');
+    app.use(cors({ origin: 'https://panel.example.com', credentials: true }));
+    app.use(express.json());
+
+    app.get('/ip', (req, res) => {
+        res.cookie('sid', 'tok123', { httpOnly: true, sameSite: 'lax' });
+        res.json({ ip: req.ip });
+    });
+
+    app.get('/{*splat}', (req, res) => {
+        res.json({ splat: req.params.splat || [] });
+    });
+
+    const server = await new Promise((resolve) => {
+        const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const ipRes = await fetch(`${base}/ip`, {
+        headers: {
+            Origin: 'https://panel.example.com',
+            'X-Forwarded-For': '203.0.113.9, 127.0.0.1',
+        },
+    });
+    assert.equal(ipRes.status, 200);
+    assert.equal(ipRes.headers.get('access-control-allow-origin'), 'https://panel.example.com');
+    assert.match(ipRes.headers.get('set-cookie') || '', /sid=tok123;.*HttpOnly/);
+    assert.deepEqual(await ipRes.json(), { ip: '203.0.113.9' });
+
+    const spaRes = await fetch(`${base}/posts/nested/page`);
+    assert.equal(spaRes.status, 200);
+    assert.deepEqual(await spaRes.json(), { splat: ['posts', 'nested', 'page'] });
+
+    // CVE-2026-90711 guard with ipaddr.js@2.5.0: short-prefix IPv4-mapped IPv6 subnet
+    // must not trust arbitrary IPv4 callers (127.0.0.1 is not inside ::ffff:10.0.0.0/104).
+    const guardedApp = express();
+    guardedApp.set('trust proxy', '::ffff:10.0.0.0/8');
+    guardedApp.get('/ip', (req, res) => res.json({ ip: req.ip }));
+    const guardedServer = await new Promise((resolve) => {
+        const s = guardedApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    t.after(() => {
+        guardedServer.closeAllConnections();
+        guardedServer.close();
+    });
+    const guardedRes = await fetch(`http://127.0.0.1:${guardedServer.address().port}/ip`, {
+        headers: { 'X-Forwarded-For': '203.0.113.77' },
+    });
+    assert.equal(guardedRes.status, 200);
+    const guardedBody = await guardedRes.json();
+    assert.notEqual(guardedBody.ip, '203.0.113.77');
 });
