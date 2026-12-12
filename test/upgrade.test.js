@@ -97,6 +97,39 @@ test('front matter parses YAML, JSON, BOM, CRLF, comments, merge keys, and horiz
     assert.equal(stringifyFrontmatter('---\nold: 1\n---\nBody\n', { title: 'New' }), '---\nold: 1\ntitle: New\n---\nBody\n');
 });
 
+test('front matter parser resists ReDoS, strips prototype-polluting keys, and bounds YAML aliases', () => {
+    const start = performance.now();
+    const whitespaceHeavy = `---\n${'   \n'.repeat(50_000)}---\nBody\n`;
+    const parsedEmpty = parseFrontmatter(whitespaceHeavy);
+    const elapsedMs = performance.now() - start;
+    assert.equal(parsedEmpty.isEmpty, true);
+    assert.equal(parsedEmpty.content, 'Body\n');
+    assert.ok(elapsedMs < 1000, `expected linear-time parse, got ${elapsedMs.toFixed(1)}ms`);
+
+    const yamlProto = parseFrontmatter('---\n__proto__:\n  polluted: true\nconstructor:\n  bad: 1\ntitle: Safe\n---\nBody\n');
+    assert.equal(Object.hasOwn(yamlProto.data, '__proto__'), false);
+    assert.equal(Object.hasOwn(yamlProto.data, 'constructor'), false);
+    assert.equal(yamlProto.data.title, 'Safe');
+    assert.equal(({}).polluted, undefined);
+
+    const jsonProto = parseFrontmatter('---json\n{"__proto__":{"polluted":true},"prototype":{"bad":1},"title":"Safe"}\n---\nBody\n');
+    assert.equal(Object.hasOwn(jsonProto.data, '__proto__'), false);
+    assert.equal(Object.hasOwn(jsonProto.data, 'prototype'), false);
+    assert.equal(jsonProto.data.title, 'Safe');
+
+    const stringified = stringifyFrontmatter('---json\n{"__proto__":{"polluted":true},"old":1}\n---\nBody\n', { title: 'Safe' });
+    assert.equal(stringified, '---\nold: 1\ntitle: Safe\n---\nBody\n');
+
+    const aliasLines = ['a: &a [1, 2]'];
+    for (let i = 0; i < 60; i += 1) {
+        aliasLines.push(`k${i}: *a`);
+    }
+    assert.throws(
+        () => parseFrontmatter(`---\n${aliasLines.join('\n')}\n---\nBody\n`),
+        /maxAliases/,
+    );
+});
+
 test('front matter round-trips through stringify and preserves YYYY-MM-DD dates', () => {
     const output = stringifyFrontmatter('Hello\n', {
         title: 'T',
@@ -345,7 +378,7 @@ test('fetchJsonWithTimeout bounds slow response bodies, not just headers', async
 
 test('multer works with deduplicated type-is 2.x for multipart, JSON, and malformed Content-Type', async (t) => {
     const app = express();
-    const upload = multer({ storage: multer.memoryStorage() });
+    const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 1024 } });
     app.post('/upload', upload.single('avatar'), (req, res) => {
         res.json({
             hasFile: Boolean(req.file),
@@ -609,11 +642,14 @@ test('argparse 3.x parses arguments and formats help output cleanly', () => {
 
 test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x, content-disposition 3.x, cookie 1.x, path-to-regexp 9.x, and statuses 3.x', async (t) => {
     const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mizuki-static-'));
+    t.after(() => {
+        fs.rmSync(staticDir, { recursive: true, force: true });
+    });
     fs.writeFileSync(path.join(staticDir, 'hello.txt'), 'static-ok');
 
     const app = express();
     app.use(express.json({ limit: '64b' }));
-    app.use(express.urlencoded({ extended: true }));
+    app.use(express.urlencoded({ extended: true, limit: '1kb' }));
     app.use('/static', express.static(staticDir));
 
     // content-type 3.x + media-typer 2.x + body-parser + negotiator
@@ -627,14 +663,18 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     });
 
     // content-disposition 3.x
-    app.get('/download', (req, res) => {
-        res.attachment(req.query.name || 'report.pdf');
+    app.get('/download', (_req, res) => {
+        res.attachment('测试文章.md');
+        res.send('file-bytes');
+    });
+    app.get('/download-ascii', (_req, res) => {
+        res.attachment('report.pdf');
         res.send('file-bytes');
     });
 
     // cookie 1.x via lib/auth.js setAuthCookie / clearAuthCookie
     app.post('/session/login', (req, res) => {
-        setAuthCookie(res, req, 'jwt.payload.sig');
+        setAuthCookie(res, req, 'sample-session-value');
         res.json({ ok: true });
     });
     app.post('/session/logout', (req, res) => {
@@ -643,10 +683,13 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     });
 
     // statuses 3.x + redirect
-    app.get('/status/:code', (req, res) => {
-        res.sendStatus(Number(req.params.code));
+    app.get('/status/404', (_req, res) => {
+        res.sendStatus(404);
     });
-    app.get('/go', (req, res) => {
+    app.get('/status/413', (_req, res) => {
+        res.sendStatus(413);
+    });
+    app.get('/go', (_req, res) => {
         res.redirect(302, '/login');
     });
 
@@ -659,7 +702,7 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     app.get('/api/users/:username', (req, res) => {
         res.json({ username: req.params.username });
     });
-    app.use('/api', (req, res) => {
+    app.use('/api', (_req, res) => {
         res.status(404).json({ error: '接口不存在' });
     });
     app.get('/{*splat}', (req, res) => {
@@ -667,9 +710,9 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     });
 
     // Error handler verifying http-errors + statuses 3.x (e.g. 413 entity.too.large, 400 decode error)
-    app.use((err, req, res, _next) => {
+    app.use((err, _req, res, _next) => {
         const status = Number.isInteger(err?.status) ? err.status : 500;
-        res.status(status).json({ status, type: err?.type ?? null, message: err?.message ?? '' });
+        res.status(status).json({ status, type: err?.type ?? null });
     });
 
     const server = http.createServer(app);
@@ -677,7 +720,6 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     t.after(() => {
         server.closeAllConnections();
         server.close();
-        fs.rmSync(staticDir, { recursive: true, force: true });
     });
     const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -726,17 +768,21 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     assert.equal((await largeRes.json()).type, 'entity.too.large');
 
     // 4. content-disposition 3.x (ASCII + UTF-8 filename)
-    const dlRes = await fetch(`${base}/download?name=${encodeURIComponent('测试文章.md')}`);
+    const dlRes = await fetch(`${base}/download`);
     assert.equal(dlRes.status, 200);
     const cd = dlRes.headers.get('content-disposition');
     assert.match(cd, /^attachment;/);
     assert.match(cd, /filename\*=UTF-8''%E6%B5%8B%E8%AF%95%E6%96%87%E7%AB%A0\.md/);
 
+    const dlAsciiRes = await fetch(`${base}/download-ascii`);
+    assert.equal(dlAsciiRes.status, 200);
+    assert.equal(dlAsciiRes.headers.get('content-disposition'), 'attachment; filename=report.pdf');
+
     // 5. cookie 1.x via setAuthCookie / clearAuthCookie
     const loginRes = await fetch(`${base}/session/login`, { method: 'POST' });
     assert.equal(loginRes.status, 200);
     const loginCookie = loginRes.headers.get('set-cookie');
-    assert.match(loginCookie, new RegExp(`^${AUTH_COOKIE_NAME}=jwt\\.payload\\.sig`));
+    assert.ok(loginCookie.startsWith(`${AUTH_COOKIE_NAME}=sample-session-value;`));
     assert.match(loginCookie, /HttpOnly/);
     assert.match(loginCookie, /SameSite=Lax/);
     assert.match(loginCookie, /Path=\/api/);
@@ -745,7 +791,7 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     const logoutRes = await fetch(`${base}/session/logout`, { method: 'POST' });
     assert.equal(logoutRes.status, 200);
     const logoutCookie = logoutRes.headers.get('set-cookie');
-    assert.match(logoutCookie, new RegExp(`^${AUTH_COOKIE_NAME}=;`));
+    assert.ok(logoutCookie.startsWith(`${AUTH_COOKIE_NAME}=;`));
     assert.match(logoutCookie, /Expires=Thu, 01 Jan 1970 00:00:00 GMT/);
 
     // 6. statuses 3.x (sendStatus + redirect + static send + 404 finalhandler)
