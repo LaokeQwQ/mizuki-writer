@@ -7,18 +7,19 @@ import os from 'node:os';
 import path from 'node:path';
 
 import express from 'express';
-import matter from 'gray-matter';
 import multer from 'multer';
 import pg from 'pg';
 
 import {
     AUTH_COOKIE_NAME,
+    clearAuthCookie,
     createCsrfMiddleware,
     getCookieToken,
     getRequestToken,
     isAllowedOrigin,
     isSecureCookie,
     parseCookies,
+    setAuthCookie,
 } from '../lib/auth.js';
 import { parseFrontmatter, stringifyFrontmatter } from '../lib/frontmatter.js';
 import { fetchJsonWithTimeout } from '../lib/fetch.js';
@@ -28,17 +29,19 @@ import { getMaxPageBackups, pruneResourceBackups } from '../routes/pages.js';
 import { detectImageType } from '../routes/settings.js';
 import { getClientIp } from '../lib/http.js';
 
-test('front matter parsing does not grow gray-matter\'s global cache', () => {
-    const before = Object.keys(matter.cache).length;
-    for (let i = 0; i < 5; i++) {
-        const { data, content } = parseFrontmatter(`---\ntitle: Post ${i}\n---\nBody ${i}\n`);
-        assert.equal(data.title, `Post ${i}`);
-        assert.equal(content.trim(), `Body ${i}`);
-    }
-    assert.equal(Object.keys(matter.cache).length, before);
+test('front matter parsing with js-yaml 5 is stateless and returns isolated objects', () => {
+    const input = '---\ntitle: Post 0\ntags:\n  - a\n---\nBody 0\n';
+    const first = parseFrontmatter(input);
+    first.data.title = 'Mutated';
+    first.data.tags.push('b');
+
+    const second = parseFrontmatter(input);
+    assert.equal(second.data.title, 'Post 0');
+    assert.deepEqual(second.data.tags, ['a']);
+    assert.equal(second.content.trim(), 'Body 0');
 });
 
-test('front matter disables gray-matter JavaScript eval engine', () => {
+test('front matter rejects JavaScript eval blocks and unsupported languages', () => {
     assert.throws(
         () => parseFrontmatter('---js\n{ title: (function(){ throw new Error("should not run"); })() }\n---\nBody\n'),
         /不支持 JavaScript frontmatter/,
@@ -47,6 +50,51 @@ test('front matter disables gray-matter JavaScript eval engine', () => {
         () => parseFrontmatter('---javascript\n{ title: "x" }\n---\nBody\n'),
         /不支持 JavaScript frontmatter/,
     );
+    assert.throws(
+        () => parseFrontmatter('---toml\ntitle = "x"\n---\nBody\n'),
+        /不支持的 frontmatter 语言/,
+    );
+    assert.throws(
+        () => parseFrontmatter('---\n- just-an-array\n---\nBody\n'),
+        /frontmatter 必须是对象/,
+    );
+});
+
+test('front matter parses YAML, JSON, BOM, CRLF, comments, merge keys, and horizontal rules', () => {
+    assert.deepEqual(parseFrontmatter('Hello world\n'), {
+        data: {},
+        content: 'Hello world\n',
+        isEmpty: false,
+        excerpt: '',
+    });
+
+    const hr = parseFrontmatter('----\nnot frontmatter\n----\n');
+    assert.deepEqual(hr.data, {});
+    assert.equal(hr.content, '----\nnot frontmatter\n----\n');
+
+    const bomCrlf = parseFrontmatter('\uFEFF---yaml\r\ntitle: CRLF\r\nyesWord: yes\r\nnoWord: no\r\n---\r\nBody\r\n');
+    assert.equal(bomCrlf.data.title, 'CRLF');
+    assert.equal(bomCrlf.data.yesWord, 'yes');
+    assert.equal(bomCrlf.data.noWord, 'no');
+    assert.equal(bomCrlf.content, 'Body\r\n');
+
+    const jsonFm = parseFrontmatter('---json\n{"title":"JSON Post","draft":false}\n---\nJson body\n');
+    assert.deepEqual(jsonFm.data, { title: 'JSON Post', draft: false });
+    assert.equal(jsonFm.content, 'Json body\n');
+
+    const emptyFm = parseFrontmatter('---\n# comment only\n---\nAfter empty\n');
+    assert.deepEqual(emptyFm.data, {});
+    assert.equal(emptyFm.isEmpty, true);
+    assert.equal(emptyFm.content, 'After empty\n');
+
+    const merged = parseFrontmatter('---\nbase: &base\n  category: Tech\n<<: *base\ntitle: Merged\ndescription: |\n  line1\n  ---\n  line2\n---\nBody\n');
+    assert.equal(merged.data.category, 'Tech');
+    assert.equal(merged.data.title, 'Merged');
+    assert.equal(merged.data.description, 'line1\n---\nline2\n');
+    assert.equal(merged.content, 'Body\n');
+
+    assert.equal(stringifyFrontmatter('Plain body', {}), 'Plain body\n');
+    assert.equal(stringifyFrontmatter('---\nold: 1\n---\nBody\n', { title: 'New' }), '---\nold: 1\ntitle: New\n---\nBody\n');
 });
 
 test('front matter round-trips through stringify and preserves YYYY-MM-DD dates', () => {
@@ -357,7 +405,7 @@ test('multer works with deduplicated type-is 2.x for multipart, JSON, and malfor
     });
 });
 
-test('pg 8 integrates cleanly with pg-types 4.1.0 and its aligned parsers', () => {
+test('pg 8 integrates cleanly with pg-types 4.1.0 and postgres-interval 4.1.1', () => {
     const { builtins } = pg.types;
 
     // Schema types used by mizuki-writer (users, login_history, operation_logs)
@@ -397,7 +445,7 @@ test('pg 8 integrates cleanly with pg-types 4.1.0 and its aligned parsers', () =
     const parseDate = pg.types.getTypeParser(builtins.DATE, 'text');
     assert.equal(parseDate('2024-01-02'), '2024-01-02');
 
-    // Arrays, bytea, JSON, ranges, and intervals (postgres-array 3.x, postgres-bytea 3.x, postgres-interval 3.x)
+    // Arrays, bytea, JSON, ranges, and intervals (postgres-array 3.x, postgres-bytea 3.x, postgres-interval 4.x)
     const parseIntArray = pg.types.getTypeParser(1007, 'text');
     assert.deepEqual(parseIntArray('{}'), []);
     assert.deepEqual(parseIntArray('{1,NULL,3}'), [1, null, 3]);
@@ -423,6 +471,14 @@ test('pg 8 integrates cleanly with pg-types 4.1.0 and its aligned parsers', () =
     assert.equal(interval.seconds, 6);
     assert.equal(interval.milliseconds, 789);
     assert.equal(interval.toISOString(), 'P1Y2M3DT4H5M6.789S');
+    assert.equal(interval.toPostgres(), '1 year 2 months 3 days 4 hours 5 minutes 6.789 seconds');
+
+    const negInterval = parseInterval('-1 year -2 mons -3 days -04:05:06.5');
+    assert.equal(negInterval.years, -1);
+    assert.equal(negInterval.hours, -4);
+    assert.equal(negInterval.milliseconds, -500);
+    assert.equal(parseInterval('').toISOString(), 'P0Y0M0DT0H0M0S');
+    assert.equal(parseInterval('').toISOStringShort(), 'PT0S');
 
     const parseIntervalArray = pg.types.getTypeParser(1187, 'text');
     const intervals = parseIntervalArray('{"01:02:03",NULL}');
@@ -541,12 +597,196 @@ test('pgpass 1.0.6 reads matching entries without split2', async () => {
     }
 });
 
-test('argparse 1.x formats help output with upgraded sprintf-js 1.1.3', () => {
+test('argparse 3.x parses arguments and formats help output cleanly', () => {
     const require = createRequire(import.meta.url);
     const { ArgumentParser } = require('argparse');
-    const parser = new ArgumentParser({ prog: 'mizuki-test', addHelp: false });
-    parser.addArgument(['-c', '--compact'], { action: 'storeTrue', help: 'compact output' });
-    const parsed = parser.parseArgs(['--compact']);
+    const parser = new ArgumentParser({ prog: 'mizuki-test', add_help: false });
+    parser.add_argument('-c', '--compact', { action: 'store_true', help: 'compact output' });
+    const parsed = parser.parse_args(['--compact']);
     assert.equal(parsed.compact, true);
-    assert.match(parser.formatHelp(), /usage: mizuki-test/);
+    assert.match(parser.format_help(), /usage: mizuki-test/);
+});
+
+test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x, content-disposition 3.x, cookie 1.x, path-to-regexp 9.x, and statuses 3.x', async (t) => {
+    const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mizuki-static-'));
+    fs.writeFileSync(path.join(staticDir, 'hello.txt'), 'static-ok');
+
+    const app = express();
+    app.use(express.json({ limit: '64b' }));
+    app.use(express.urlencoded({ extended: true }));
+    app.use('/static', express.static(staticDir));
+
+    // content-type 3.x + media-typer 2.x + body-parser + negotiator
+    app.post('/echo', (req, res) => {
+        res.json({
+            body: req.body,
+            isJson: req.is('json'),
+            isVendorJson: req.is('+json'),
+            accepted: req.accepts(['json', 'html']),
+        });
+    });
+
+    // content-disposition 3.x
+    app.get('/download', (req, res) => {
+        res.attachment(req.query.name || 'report.pdf');
+        res.send('file-bytes');
+    });
+
+    // cookie 1.x via lib/auth.js setAuthCookie / clearAuthCookie
+    app.post('/session/login', (req, res) => {
+        setAuthCookie(res, req, 'jwt.payload.sig');
+        res.json({ ok: true });
+    });
+    app.post('/session/logout', (req, res) => {
+        clearAuthCookie(res, req);
+        res.json({ ok: true });
+    });
+
+    // statuses 3.x + redirect
+    app.get('/status/:code', (req, res) => {
+        res.sendStatus(Number(req.params.code));
+    });
+    app.get('/go', (req, res) => {
+        res.redirect(302, '/login');
+    });
+
+    // path-to-regexp 9.x: nested wildcard (*slug), named param (:username), and SPA fallback ({*splat})
+    const postsRouter = express.Router();
+    postsRouter.get('/*slug', (req, res) => {
+        res.json({ slug: req.params.slug });
+    });
+    app.use('/api/posts', postsRouter);
+    app.get('/api/users/:username', (req, res) => {
+        res.json({ username: req.params.username });
+    });
+    app.use('/api', (req, res) => {
+        res.status(404).json({ error: '接口不存在' });
+    });
+    app.get('/{*splat}', (req, res) => {
+        res.json({ spa: true, splat: req.params.splat ?? [] });
+    });
+
+    // Error handler verifying http-errors + statuses 3.x (e.g. 413 entity.too.large, 400 decode error)
+    app.use((err, req, res, _next) => {
+        const status = Number.isInteger(err?.status) ? err.status : 500;
+        res.status(status).json({ status, type: err?.type ?? null, message: err?.message ?? '' });
+    });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+        fs.rmSync(staticDir, { recursive: true, force: true });
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // 1. JSON body parsing & Accept negotiation (content-type 3.x + negotiator + type-is + media-typer 2.x)
+    const jsonRes = await fetch(`${base}/echo`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': ' APPLICATION/JSON ; Charset="UTF-8" ',
+            Accept: 'text/html;q=0.5, application/json;q=0.9',
+        },
+        body: JSON.stringify({ hello: 'world' }),
+    });
+    assert.equal(jsonRes.status, 200);
+    assert.deepEqual(await jsonRes.json(), {
+        body: { hello: 'world' },
+        isJson: 'json',
+        isVendorJson: false,
+        accepted: 'json',
+    });
+
+    // 1b. Structured syntax suffix (+json) matching through type-is + media-typer 2.x
+    const vendorRes = await fetch(`${base}/echo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/vnd.api+json' },
+        body: '{}',
+    });
+    assert.equal(vendorRes.status, 200);
+    assert.equal((await vendorRes.json()).isVendorJson, 'application/vnd.api+json');
+
+    // 2. URL-encoded body parsing
+    const formRes = await fetch(`${base}/echo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
+        body: 'title=Mizuki&draft=false',
+    });
+    assert.equal(formRes.status, 200);
+    assert.deepEqual((await formRes.json()).body, { title: 'Mizuki', draft: 'false' });
+
+    // 3. Oversized JSON payload triggers body-parser / raw-body / http-errors 413 cleanly
+    const largeRes = await fetch(`${base}/echo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: 'x'.repeat(200) }),
+    });
+    assert.equal(largeRes.status, 413);
+    assert.equal((await largeRes.json()).type, 'entity.too.large');
+
+    // 4. content-disposition 3.x (ASCII + UTF-8 filename)
+    const dlRes = await fetch(`${base}/download?name=${encodeURIComponent('测试文章.md')}`);
+    assert.equal(dlRes.status, 200);
+    const cd = dlRes.headers.get('content-disposition');
+    assert.match(cd, /^attachment;/);
+    assert.match(cd, /filename\*=UTF-8''%E6%B5%8B%E8%AF%95%E6%96%87%E7%AB%A0\.md/);
+
+    // 5. cookie 1.x via setAuthCookie / clearAuthCookie
+    const loginRes = await fetch(`${base}/session/login`, { method: 'POST' });
+    assert.equal(loginRes.status, 200);
+    const loginCookie = loginRes.headers.get('set-cookie');
+    assert.match(loginCookie, new RegExp(`^${AUTH_COOKIE_NAME}=jwt\\.payload\\.sig`));
+    assert.match(loginCookie, /HttpOnly/);
+    assert.match(loginCookie, /SameSite=Lax/);
+    assert.match(loginCookie, /Path=\/api/);
+    assert.match(loginCookie, /Max-Age=604800/);
+
+    const logoutRes = await fetch(`${base}/session/logout`, { method: 'POST' });
+    assert.equal(logoutRes.status, 200);
+    const logoutCookie = logoutRes.headers.get('set-cookie');
+    assert.match(logoutCookie, new RegExp(`^${AUTH_COOKIE_NAME}=;`));
+    assert.match(logoutCookie, /Expires=Thu, 01 Jan 1970 00:00:00 GMT/);
+
+    // 6. statuses 3.x (sendStatus + redirect + static send + 404 finalhandler)
+    const st404 = await fetch(`${base}/status/404`);
+    assert.equal(st404.status, 404);
+    assert.equal(await st404.text(), 'Not Found');
+
+    const st413 = await fetch(`${base}/status/413`);
+    assert.equal(st413.status, 413);
+    assert.equal(await st413.text(), 'Content Too Large');
+
+    const redir = await fetch(`${base}/go`, { redirect: 'manual' });
+    assert.equal(redir.status, 302);
+    assert.equal(redir.headers.get('location'), '/login');
+
+    const staticOk = await fetch(`${base}/static/hello.txt`);
+    assert.equal(staticOk.status, 200);
+    assert.equal(await staticOk.text(), 'static-ok');
+    assert.ok(staticOk.headers.get('etag'));
+
+    // 7. path-to-regexp 9.x routing (wildcard, nested UTF-8, named param, SPA fallback, invalid encoding)
+    const postRes = await fetch(`${base}/api/posts/2026/${encodeURIComponent('中文文章')}`);
+    assert.equal(postRes.status, 200);
+    assert.deepEqual(await postRes.json(), { slug: ['2026', '中文文章'] });
+
+    const userRes = await fetch(`${base}/api/users/alice_01`);
+    assert.equal(userRes.status, 200);
+    assert.deepEqual(await userRes.json(), { username: 'alice_01' });
+
+    const apiMissing = await fetch(`${base}/api/unknown`);
+    assert.equal(apiMissing.status, 404);
+    assert.deepEqual(await apiMissing.json(), { error: '接口不存在' });
+
+    const spaRoot = await fetch(`${base}/`);
+    assert.equal(spaRoot.status, 200);
+    assert.deepEqual(await spaRoot.json(), { spa: true, splat: [] });
+
+    const spaNested = await fetch(`${base}/editor/posts/hello`);
+    assert.equal(spaNested.status, 200);
+    assert.deepEqual(await spaNested.json(), { spa: true, splat: ['editor', 'posts', 'hello'] });
+
+    const badEncoding = await fetch(`${base}/api/users/%E0%A4%A`);
+    assert.equal(badEncoding.status, 400);
 });
