@@ -110,7 +110,12 @@ test('front matter parser resists ReDoS, strips prototype-polluting keys, and bo
     assert.equal(Object.hasOwn(yamlProto.data, '__proto__'), false);
     assert.equal(Object.hasOwn(yamlProto.data, 'constructor'), false);
     assert.equal(yamlProto.data.title, 'Safe');
-    assert.equal(({}).polluted, undefined);
+    assert.equal(Object.hasOwn(Object.prototype, 'polluted'), false);
+
+    assert.throws(
+        () => parseFrontmatter('---\nfn: !!js/function "function() { return 1; }"\n---\nBody\n'),
+        /unknown scalar tag/,
+    );
 
     const jsonProto = parseFrontmatter('---json\n{"__proto__":{"polluted":true},"prototype":{"bad":1},"title":"Safe"}\n---\nBody\n');
     assert.equal(Object.hasOwn(jsonProto.data, '__proto__'), false);
@@ -377,18 +382,31 @@ test('fetchJsonWithTimeout bounds slow response bodies, not just headers', async
 });
 
 test('multer works with deduplicated type-is 2.x for multipart, JSON, and malformed Content-Type', async (t) => {
-    const app = express();
+    let captured = null;
     const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 1024 } });
-    app.post('/upload', upload.single('avatar'), (req, res) => {
-        res.json({
-            hasFile: Boolean(req.file),
-            filename: req.file?.originalname ?? null,
-            size: req.file?.size ?? 0,
-            label: req.body?.label ?? null,
+    const uploadSingle = upload.single('avatar');
+    const server = http.createServer((req, res) => {
+        if (req.method !== 'POST' || req.url !== '/upload') {
+            res.writeHead(404).end();
+            return;
+        }
+        uploadSingle(req, res, (err) => {
+            if (err) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end('{"ok":false}');
+                return;
+            }
+            captured = {
+                hasFile: Boolean(req.file),
+                filename: req.file?.originalname ?? null,
+                size: req.file?.size ?? 0,
+                label: req.body?.label ?? null,
+            };
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('{"ok":true}');
         });
     });
 
-    const server = http.createServer(app);
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     t.after(() => {
         server.closeAllConnections();
@@ -402,7 +420,8 @@ test('multer works with deduplicated type-is 2.x for multipart, JSON, and malfor
     form.append('avatar', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'a.png');
     const mpRes = await fetch(`${base}/upload`, { method: 'POST', body: form });
     assert.equal(mpRes.status, 200);
-    assert.deepEqual(await mpRes.json(), {
+    assert.deepEqual(await mpRes.json(), { ok: true });
+    assert.deepEqual(captured, {
         hasFile: true,
         filename: 'a.png',
         size: 4,
@@ -410,13 +429,15 @@ test('multer works with deduplicated type-is 2.x for multipart, JSON, and malfor
     });
 
     // Non-multipart request is skipped cleanly by multer
+    captured = null;
     const jsonRes = await fetch(`${base}/upload`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{"ok":true}',
     });
     assert.equal(jsonRes.status, 200);
-    assert.deepEqual(await jsonRes.json(), {
+    assert.deepEqual(await jsonRes.json(), { ok: true });
+    assert.deepEqual(captured, {
         hasFile: false,
         filename: null,
         size: 0,
@@ -424,13 +445,15 @@ test('multer works with deduplicated type-is 2.x for multipart, JSON, and malfor
     });
 
     // Malformed Content-Type does not crash multer/type-is
+    captured = null;
     const badRes = await fetch(`${base}/upload`, {
         method: 'POST',
         headers: { 'Content-Type': ';;;' },
         body: 'raw',
     });
     assert.equal(badRes.status, 200);
-    assert.deepEqual(await badRes.json(), {
+    assert.deepEqual(await badRes.json(), { ok: true });
+    assert.deepEqual(captured, {
         hasFile: false,
         filename: null,
         size: 0,
@@ -569,10 +592,13 @@ test('proxy-addr and Express trust proxy work cleanly with upgraded ipaddr.js 2.
     assert.throws(() => proxyaddr.compile('10.0.0.1/33'), TypeError);
 
     // End-to-end Express trust proxy check with loopback and hop-count modes
+    let observedClient = null;
     const app = express();
+    app.disable('x-powered-by');
     app.set('trust proxy', 'loopback');
     app.get('/ip', (req, res) => {
-        res.json({ ip: getClientIp(req), ips: req.ips });
+        observedClient = { ip: getClientIp(req), ips: req.ips };
+        res.json({ ok: true });
     });
 
     const server = http.createServer(app);
@@ -587,7 +613,8 @@ test('proxy-addr and Express trust proxy work cleanly with upgraded ipaddr.js 2.
         headers: { 'X-Forwarded-For': '203.0.113.9, 127.0.0.1' },
     });
     assert.equal(v4Res.status, 200);
-    assert.deepEqual(await v4Res.json(), {
+    assert.deepEqual(await v4Res.json(), { ok: true });
+    assert.deepEqual(observedClient, {
         ip: '203.0.113.9',
         ips: ['203.0.113.9', '127.0.0.1'],
     });
@@ -596,7 +623,8 @@ test('proxy-addr and Express trust proxy work cleanly with upgraded ipaddr.js 2.
         headers: { 'X-Forwarded-For': '2001:db8::42' },
     });
     assert.equal(v6Res.status, 200);
-    assert.deepEqual(await v6Res.json(), {
+    assert.deepEqual(await v6Res.json(), { ok: true });
+    assert.deepEqual(observedClient, {
         ip: '2001:db8::42',
         ips: ['2001:db8::42'],
     });
@@ -610,14 +638,14 @@ test('pgpass 1.0.6 reads matching entries without split2', async () => {
     const prevPgPassFile = process.env.PGPASSFILE;
     const prevPgPassword = process.env.PGPASSWORD;
     try {
-        fs.writeFileSync(passFile, 'localhost:5432:mizuki_admin:mizuki_write:s3cr\\:et\n', { mode: 0o600 });
+        fs.writeFileSync(passFile, 'localhost:5432:mizuki_admin:mizuki_write:alpha\\:beta\n', { mode: 0o600 });
         process.env.PGPASSFILE = passFile;
         delete process.env.PGPASSWORD;
 
         const matched = await new Promise((resolve) => {
             pgpass({ host: 'localhost', port: 5432, database: 'mizuki_admin', user: 'mizuki_write' }, resolve);
         });
-        assert.equal(matched, 's3cr:et');
+        assert.equal(matched, 'alpha:beta');
 
         const unmatched = await new Promise((resolve) => {
             pgpass({ host: 'localhost', port: 5432, database: 'other_db', user: 'mizuki_write' }, resolve);
@@ -641,25 +669,31 @@ test('argparse 3.x parses arguments and formats help output cleanly', () => {
 });
 
 test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x, content-disposition 3.x, cookie 1.x, path-to-regexp 9.x, and statuses 3.x', async (t) => {
-    const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mizuki-static-'));
+    const prevCookieSecure = process.env.COOKIE_SECURE;
+    delete process.env.COOKIE_SECURE;
     t.after(() => {
-        fs.rmSync(staticDir, { recursive: true, force: true });
+        if (prevCookieSecure === undefined) delete process.env.COOKIE_SECURE;
+        else process.env.COOKIE_SECURE = prevCookieSecure;
     });
-    fs.writeFileSync(path.join(staticDir, 'hello.txt'), 'static-ok');
+
+    let lastEcho = null;
+    let lastRoute = null;
+    let lastErrorType = null;
 
     const app = express();
+    app.disable('x-powered-by');
     app.use(express.json({ limit: '64b' }));
-    app.use(express.urlencoded({ extended: true, limit: '1kb' }));
-    app.use('/static', express.static(staticDir));
+    app.use(express.urlencoded({ extended: true, limit: '1kb', parameterLimit: 100 }));
 
     // content-type 3.x + media-typer 2.x + body-parser + negotiator
     app.post('/echo', (req, res) => {
-        res.json({
+        lastEcho = {
             body: req.body,
             isJson: req.is('json'),
             isVendorJson: req.is('+json'),
             accepted: req.accepts(['json', 'html']),
-        });
+        };
+        res.json({ ok: true });
     });
 
     // content-disposition 3.x
@@ -673,12 +707,12 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     });
 
     // cookie 1.x via lib/auth.js setAuthCookie / clearAuthCookie
-    app.post('/session/login', (req, res) => {
-        setAuthCookie(res, req, 'sample-session-value');
+    app.post('/cookie/set', (_req, res) => {
+        setAuthCookie(res, { secure: true }, 'sample-value');
         res.json({ ok: true });
     });
-    app.post('/session/logout', (req, res) => {
-        clearAuthCookie(res, req);
+    app.post('/cookie/clear', (_req, res) => {
+        clearAuthCookie(res, { secure: true });
         res.json({ ok: true });
     });
 
@@ -696,23 +730,27 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     // path-to-regexp 9.x: nested wildcard (*slug), named param (:username), and SPA fallback ({*splat})
     const postsRouter = express.Router();
     postsRouter.get('/*slug', (req, res) => {
-        res.json({ slug: req.params.slug });
+        lastRoute = { slug: req.params.slug };
+        res.json({ ok: true });
     });
     app.use('/api/posts', postsRouter);
     app.get('/api/users/:username', (req, res) => {
-        res.json({ username: req.params.username });
+        lastRoute = { username: req.params.username };
+        res.json({ ok: true });
     });
     app.use('/api', (_req, res) => {
         res.status(404).json({ error: '接口不存在' });
     });
     app.get('/{*splat}', (req, res) => {
-        res.json({ spa: true, splat: req.params.splat ?? [] });
+        lastRoute = { spa: true, splat: req.params.splat ?? [] };
+        res.json({ ok: true });
     });
 
     // Error handler verifying http-errors + statuses 3.x (e.g. 413 entity.too.large, 400 decode error)
     app.use((err, _req, res, _next) => {
         const status = Number.isInteger(err?.status) ? err.status : 500;
-        res.status(status).json({ status, type: err?.type ?? null });
+        lastErrorType = err?.type ?? null;
+        res.status(status).json({ status });
     });
 
     const server = http.createServer(app);
@@ -733,7 +771,8 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
         body: JSON.stringify({ hello: 'world' }),
     });
     assert.equal(jsonRes.status, 200);
-    assert.deepEqual(await jsonRes.json(), {
+    assert.deepEqual(await jsonRes.json(), { ok: true });
+    assert.deepEqual(lastEcho, {
         body: { hello: 'world' },
         isJson: 'json',
         isVendorJson: false,
@@ -747,7 +786,7 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
         body: '{}',
     });
     assert.equal(vendorRes.status, 200);
-    assert.equal((await vendorRes.json()).isVendorJson, 'application/vnd.api+json');
+    assert.equal(lastEcho.isVendorJson, 'application/vnd.api+json');
 
     // 2. URL-encoded body parsing
     const formRes = await fetch(`${base}/echo`, {
@@ -756,16 +795,18 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
         body: 'title=Mizuki&draft=false',
     });
     assert.equal(formRes.status, 200);
-    assert.deepEqual((await formRes.json()).body, { title: 'Mizuki', draft: 'false' });
+    assert.deepEqual(lastEcho.body, { title: 'Mizuki', draft: 'false' });
 
     // 3. Oversized JSON payload triggers body-parser / raw-body / http-errors 413 cleanly
+    lastErrorType = null;
     const largeRes = await fetch(`${base}/echo`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ data: 'x'.repeat(200) }),
     });
     assert.equal(largeRes.status, 413);
-    assert.equal((await largeRes.json()).type, 'entity.too.large');
+    assert.deepEqual(await largeRes.json(), { status: 413 });
+    assert.equal(lastErrorType, 'entity.too.large');
 
     // 4. content-disposition 3.x (ASCII + UTF-8 filename)
     const dlRes = await fetch(`${base}/download`);
@@ -779,22 +820,23 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     assert.equal(dlAsciiRes.headers.get('content-disposition'), 'attachment; filename=report.pdf');
 
     // 5. cookie 1.x via setAuthCookie / clearAuthCookie
-    const loginRes = await fetch(`${base}/session/login`, { method: 'POST' });
-    assert.equal(loginRes.status, 200);
-    const loginCookie = loginRes.headers.get('set-cookie');
-    assert.ok(loginCookie.startsWith(`${AUTH_COOKIE_NAME}=sample-session-value;`));
-    assert.match(loginCookie, /HttpOnly/);
-    assert.match(loginCookie, /SameSite=Lax/);
-    assert.match(loginCookie, /Path=\/api/);
-    assert.match(loginCookie, /Max-Age=604800/);
+    const setRes = await fetch(`${base}/cookie/set`, { method: 'POST' });
+    assert.equal(setRes.status, 200);
+    const setCookieHeader = setRes.headers.get('set-cookie');
+    assert.ok(setCookieHeader.startsWith(`${AUTH_COOKIE_NAME}=sample-value;`));
+    assert.match(setCookieHeader, /HttpOnly/);
+    assert.match(setCookieHeader, /Secure/);
+    assert.match(setCookieHeader, /SameSite=Lax/);
+    assert.match(setCookieHeader, /Path=\/api/);
+    assert.match(setCookieHeader, /Max-Age=604800/);
 
-    const logoutRes = await fetch(`${base}/session/logout`, { method: 'POST' });
-    assert.equal(logoutRes.status, 200);
-    const logoutCookie = logoutRes.headers.get('set-cookie');
-    assert.ok(logoutCookie.startsWith(`${AUTH_COOKIE_NAME}=;`));
-    assert.match(logoutCookie, /Expires=Thu, 01 Jan 1970 00:00:00 GMT/);
+    const clearRes = await fetch(`${base}/cookie/clear`, { method: 'POST' });
+    assert.equal(clearRes.status, 200);
+    const clearCookieHeader = clearRes.headers.get('set-cookie');
+    assert.ok(clearCookieHeader.startsWith(`${AUTH_COOKIE_NAME}=;`));
+    assert.match(clearCookieHeader, /Expires=Thu, 01 Jan 1970 00:00:00 GMT/);
 
-    // 6. statuses 3.x (sendStatus + redirect + static send + 404 finalhandler)
+    // 6. statuses 3.x (sendStatus + redirect)
     const st404 = await fetch(`${base}/status/404`);
     assert.equal(st404.status, 404);
     assert.equal(await st404.text(), 'Not Found');
@@ -807,19 +849,14 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
     assert.equal(redir.status, 302);
     assert.equal(redir.headers.get('location'), '/login');
 
-    const staticOk = await fetch(`${base}/static/hello.txt`);
-    assert.equal(staticOk.status, 200);
-    assert.equal(await staticOk.text(), 'static-ok');
-    assert.ok(staticOk.headers.get('etag'));
-
     // 7. path-to-regexp 9.x routing (wildcard, nested UTF-8, named param, SPA fallback, invalid encoding)
     const postRes = await fetch(`${base}/api/posts/2026/${encodeURIComponent('中文文章')}`);
     assert.equal(postRes.status, 200);
-    assert.deepEqual(await postRes.json(), { slug: ['2026', '中文文章'] });
+    assert.deepEqual(lastRoute, { slug: ['2026', '中文文章'] });
 
     const userRes = await fetch(`${base}/api/users/alice_01`);
     assert.equal(userRes.status, 200);
-    assert.deepEqual(await userRes.json(), { username: 'alice_01' });
+    assert.deepEqual(lastRoute, { username: 'alice_01' });
 
     const apiMissing = await fetch(`${base}/api/unknown`);
     assert.equal(apiMissing.status, 404);
@@ -827,12 +864,52 @@ test('Express 5 works end-to-end with upgraded content-type 3.x, media-typer 2.x
 
     const spaRoot = await fetch(`${base}/`);
     assert.equal(spaRoot.status, 200);
-    assert.deepEqual(await spaRoot.json(), { spa: true, splat: [] });
+    assert.deepEqual(lastRoute, { spa: true, splat: [] });
 
     const spaNested = await fetch(`${base}/editor/posts/hello`);
     assert.equal(spaNested.status, 200);
-    assert.deepEqual(await spaNested.json(), { spa: true, splat: ['editor', 'posts', 'hello'] });
+    assert.deepEqual(lastRoute, { spa: true, splat: ['editor', 'posts', 'hello'] });
 
     const badEncoding = await fetch(`${base}/api/users/%E0%A4%A`);
     assert.equal(badEncoding.status, 400);
+});
+
+test('express.static serves files with ETag, 304 conditional cache, and 404 via statuses 3.x', async (t) => {
+    const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mizuki-static-'));
+    t.after(() => {
+        fs.rmSync(staticDir, { recursive: true, force: true });
+    });
+    fs.writeFileSync(path.join(staticDir, 'hello.txt'), 'static-ok');
+
+    const serveStatic = express.static(staticDir);
+    const server = http.createServer((req, res) => {
+        serveStatic(req, res, () => {
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            res.end('Not Found');
+        });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const staticOk = await fetch(`${base}/hello.txt`);
+    assert.equal(staticOk.status, 200);
+    assert.equal(await staticOk.text(), 'static-ok');
+    const etag = staticOk.headers.get('etag');
+    assert.ok(etag);
+
+    const notModifiedStatus = await new Promise((resolve, reject) => {
+        const req = http.get(`${base}/hello.txt`, { headers: { 'If-None-Match': etag } }, (res) => {
+            res.resume();
+            resolve(res.statusCode);
+        });
+        req.on('error', reject);
+    });
+    assert.equal(notModifiedStatus, 304);
+
+    const missing = await fetch(`${base}/missing.txt`);
+    assert.equal(missing.status, 404);
 });
