@@ -5,7 +5,7 @@
   "type": "module",
   "main": "server.js",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "start": "node server.js",
@@ -17,10 +17,27 @@
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
-    "gray-matter": "^4.0.3",
+    "js-yaml": "^5.6.0",
     "jsonwebtoken": "^9.0.3",
     "marked": "^18.4.1",
     "multer": "^2.5.0",
     "pg": "^8.23.1"
+  },
+  "overrides": {
+    "content-disposition": "^3.1.0",
+    "content-type": "^3.1.1",
+    "cookie": "^1.1.1",
+    "ipaddr.js": "^2.5.0",
+    "media-typer": "^2.0.0",
+    "multer": {
+      "type-is": "^2.1.0"
+    },
+    "path-to-regexp": "^9.0.1",
+    "pg": {
+      "pg-types": "^4.1.0",
+      "pgpass": "^1.0.6"
+    },
+    "postgres-interval": "^4.1.1",
+    "statuses": "^3.0.0"
   }
 }
