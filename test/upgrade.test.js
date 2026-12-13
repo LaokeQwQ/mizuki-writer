@@ -448,6 +448,56 @@ function pgErrorResponse(code, message) {
     ]));
 }
 
+function parseBindMessage(body) {
+    const portalEnd = body.indexOf(0);
+    const stmtEnd = portalEnd === -1 ? -1 : body.indexOf(0, portalEnd + 1);
+    if (portalEnd === -1 || stmtEnd === -1) return null;
+
+    let offset = stmtEnd + 1;
+    const readInt16 = () => {
+        if (offset + 2 > body.length) return null;
+        const val = body.readInt16BE(offset);
+        offset += 2;
+        return val;
+    };
+    const readInt32 = () => {
+        if (offset + 4 > body.length) return null;
+        const val = body.readInt32BE(offset);
+        offset += 4;
+        return val;
+    };
+
+    const fmtCount = readInt16();
+    if (fmtCount === null || fmtCount < 0 || offset + fmtCount * 2 > body.length) return null;
+    offset += fmtCount * 2;
+
+    const paramCount = readInt16();
+    if (paramCount === null || paramCount < 0) return null;
+    const boundParams = [];
+    for (let i = 0; i < paramCount; i++) {
+        const pLen = readInt32();
+        if (pLen === null) return null;
+        if (pLen === -1) {
+            boundParams.push(null);
+            continue;
+        }
+        if (pLen < 0 || offset + pLen > body.length) return null;
+        boundParams.push(body.subarray(offset, offset + pLen).toString('utf8'));
+        offset += pLen;
+    }
+
+    const resFmtCount = readInt16();
+    if (resFmtCount === null || resFmtCount < 0 || offset + resFmtCount * 2 > body.length) return null;
+    const resultFormats = [];
+    for (let i = 0; i < resFmtCount; i++) {
+        const fmt = readInt16();
+        if (fmt === null) return null;
+        resultFormats.push(fmt);
+    }
+
+    return { boundParams, resultFormats };
+}
+
 function startMockPostgresServer(t) {
     const executed = [];
     const server = net.createServer((socket) => {
@@ -514,7 +564,10 @@ function startMockPostgresServer(t) {
         const describeForSql = (sql, kind) => {
             const normalized = sql.trim();
             const paramMatches = normalized.match(/\$\d+/g) || [];
-            const maxParam = paramMatches.reduce((max, token) => Math.max(max, Number(token.slice(1))), 0);
+            const maxParam = Math.min(
+                paramMatches.reduce((max, token) => Math.max(max, Number(token.slice(1))), 0),
+                1024,
+            );
             const paramOids = Array.from({ length: maxParam }, () => 25);
             const prefix = kind === 'S' ? [pgParameterDescription(paramOids)] : [];
 
@@ -532,6 +585,10 @@ function startMockPostgresServer(t) {
             if (!startupDone) {
                 if (buffer.length < 4) return;
                 const len = buffer.readInt32BE(0);
+                if (len < 4) {
+                    socket.destroy();
+                    return;
+                }
                 if (buffer.length < len) return;
                 buffer = buffer.subarray(len);
                 startupDone = true;
@@ -546,6 +603,10 @@ function startMockPostgresServer(t) {
             while (buffer.length >= 5) {
                 const type = String.fromCharCode(buffer[0]);
                 const len = buffer.readInt32BE(1);
+                if (len < 4) {
+                    socket.destroy();
+                    return;
+                }
                 if (buffer.length < len + 1) return;
                 const body = buffer.subarray(5, len + 1);
                 buffer = buffer.subarray(len + 1);
@@ -555,44 +616,36 @@ function startMockPostgresServer(t) {
                     return;
                 }
                 if (type === 'Q') {
-                    const sql = body.toString('utf8').replace(/\0+$/, '');
+                    let sqlEnd = body.length;
+                    while (sqlEnd > 0 && body[sqlEnd - 1] === 0) sqlEnd--;
+                    const sql = body.subarray(0, sqlEnd).toString('utf8');
                     socket.write(Buffer.concat([
                         respondForSql(sql, [], false),
                         pgReadyForQuery(txStatus),
                     ]));
                 } else if (type === 'P') {
                     const firstNull = body.indexOf(0);
-                    const secondNull = body.indexOf(0, firstNull + 1);
+                    const secondNull = firstNull === -1 ? -1 : body.indexOf(0, firstNull + 1);
+                    if (firstNull === -1 || secondNull === -1) {
+                        socket.destroy();
+                        return;
+                    }
                     parsedSql = body.subarray(firstNull + 1, secondNull).toString('utf8');
                     socket.write(pgMessage('1', Buffer.alloc(0)));
                 } else if (type === 'D') {
+                    if (body.length < 1) {
+                        socket.destroy();
+                        return;
+                    }
                     const kind = String.fromCharCode(body[0]);
                     socket.write(describeForSql(parsedSql, kind));
                 } else if (type === 'B') {
-                    let offset = body.indexOf(0) + 1; // portal
-                    offset = body.indexOf(0, offset) + 1; // statement
-                    const fmtCount = body.readInt16BE(offset);
-                    offset += 2 + fmtCount * 2;
-                    const paramCount = body.readInt16BE(offset);
-                    offset += 2;
-                    boundParams = [];
-                    for (let i = 0; i < paramCount; i++) {
-                        const pLen = body.readInt32BE(offset);
-                        offset += 4;
-                        if (pLen === -1) {
-                            boundParams.push(null);
-                        } else {
-                            boundParams.push(body.subarray(offset, offset + pLen).toString('utf8'));
-                            offset += pLen;
-                        }
+                    const parsedBind = parseBindMessage(body);
+                    if (!parsedBind) {
+                        socket.destroy();
+                        return;
                     }
-                    const resFmtCount = body.readInt16BE(offset);
-                    offset += 2;
-                    resultFormats = [];
-                    for (let i = 0; i < resFmtCount; i++) {
-                        resultFormats.push(body.readInt16BE(offset));
-                        offset += 2;
-                    }
+                    ({ boundParams, resultFormats } = parsedBind);
                     socket.write(pgMessage('2', Buffer.alloc(0)));
                 } else if (type === 'E') {
                     socket.write(respondForSql(parsedSql, boundParams, true));
@@ -694,6 +747,30 @@ test('db pool rejects NUL bytes in config/env and supports initDatabase, paramet
     assert.ok(txSqls.includes('BEGIN'));
     assert.ok(txSqls.includes('COMMIT'));
     assert.ok(txSqls.includes('ROLLBACK'));
+
+    // Verify simple-query ('Q') trailing-NUL trimming stays linear on large NUL padding.
+    await new Promise((resolve, reject) => {
+        const rawSocket = net.createConnection({ host: '127.0.0.1', port: mock.port }, () => {
+            const startupBody = Buffer.from('user\0tester\0database\0mizuki_test\0\0', 'utf8');
+            const startupHeader = Buffer.alloc(8);
+            startupHeader.writeInt32BE(startupBody.length + 8, 0);
+            startupHeader.writeInt32BE(196608, 4);
+            const paddedSql = Buffer.concat([
+                Buffer.from('SELECT COUNT(*) as cnt FROM users', 'utf8'),
+                Buffer.alloc(20_000, 0),
+            ]);
+            rawSocket.write(Buffer.concat([
+                startupHeader,
+                startupBody,
+                pgMessage('Q', paddedSql),
+                pgMessage('X', Buffer.alloc(0)),
+            ]));
+        });
+        rawSocket.on('error', reject);
+        rawSocket.on('close', resolve);
+        rawSocket.resume();
+    });
+    assert.equal(mock.executed.at(-1)?.sql, 'SELECT COUNT(*) as cnt FROM users');
 });
 
 test('avatar multer limits reject deeply nested fields and oversized array indices while allowing normal uploads', async (t) => {
@@ -769,7 +846,7 @@ test('express 5, proxy-addr + ipaddr.js@2.5.0, cors, and wildcard routes work en
     app.use(express.json());
 
     app.get('/ip', (req, res) => {
-        res.cookie('sid', 'tok123', { httpOnly: true, sameSite: 'lax' });
+        res.cookie('sid', 'tok123', { httpOnly: true, sameSite: 'lax', secure: true });
         res.json({ ip: req.ip });
     });
 
@@ -794,7 +871,10 @@ test('express 5, proxy-addr + ipaddr.js@2.5.0, cors, and wildcard routes work en
     });
     assert.equal(ipRes.status, 200);
     assert.equal(ipRes.headers.get('access-control-allow-origin'), 'https://panel.example.com');
-    assert.match(ipRes.headers.get('set-cookie') || '', /sid=tok123;.*HttpOnly/);
+    const setCookie = ipRes.headers.get('set-cookie') || '';
+    assert.match(setCookie, /^sid=tok123;/);
+    assert.ok(setCookie.includes('HttpOnly'));
+    assert.ok(setCookie.includes('Secure'));
     assert.deepEqual(await ipRes.json(), { ip: '203.0.113.9' });
 
     const spaRes = await fetch(`${base}/posts/nested/page`);
