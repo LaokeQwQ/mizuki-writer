@@ -47,9 +47,18 @@ const storage = multer.diskStorage({
     },
 });
 
+export const AVATAR_UPLOAD_LIMITS = {
+    fileSize: 5 * 1024 * 1024, // 5MB
+    files: 1,
+    fields: 10,
+    parts: 11,
+    fieldNestingDepth: 5,
+    fieldArrayIndexLimit: 20,
+};
+
 const upload = multer({
     storage,
-    limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+    limits: AVATAR_UPLOAD_LIMITS,
     fileFilter: (req, file, cb) => {
         const allowed = /\.(jpg|jpeg|png|gif|webp)$/i;
         const allowedMimeTypes = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
