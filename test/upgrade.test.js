@@ -114,6 +114,14 @@ test('front matter handles BOM, CRLF, empty blocks, and round-trips YYYY-MM-DD d
         data: {},
         content: '---\ntitle: Unclosed\nBody\n',
     });
+    assert.deepEqual(parseFrontmatter('--- yaml\ntitle: SpaceBeforeLang\n---\nBody\n'), {
+        data: {},
+        content: '--- yaml\ntitle: SpaceBeforeLang\n---\nBody\n',
+    });
+    assert.deepEqual(parseFrontmatter('---yaml  \t\ntitle: SpacedFence\n---\t \nBody\n'), {
+        data: { title: 'SpacedFence' },
+        content: 'Body\n',
+    });
 
     const output = stringifyFrontmatter('Hello\n', {
         title: 'T',
@@ -122,6 +130,9 @@ test('front matter handles BOM, CRLF, empty blocks, and round-trips YYYY-MM-DD d
         precise: new Date('2024-01-02T10:30:00.000Z'),
         note: '2024-01-02T00:00:00.000Z',
         dateStr: '2024-01-02',
+        tzDateStr: '2024-01-02 12:34:56.123 +08:00',
+        trailingDot: '2024-01-02 12:34:56.',
+        trailingSpace: '2024-01-02 12:34:56 ',
         description: 'line1\npublished: 2024-01-02T00:00:00.000Z',
         tags: ['a', 'b'],
         draft: false,
@@ -131,6 +142,7 @@ test('front matter handles BOM, CRLF, empty blocks, and round-trips YYYY-MM-DD d
     assert.match(output, /^precise: 2024-01-02T10:30:00\.000Z$/m);
     assert.match(output, /note: '2024-01-02T00:00:00\.000Z'/);
     assert.match(output, /dateStr: '2024-01-02'/);
+    assert.match(output, /tzDateStr: '2024-01-02 12:34:56\.123 \+08:00'/);
 
     const { data, content } = parseFrontmatter(output);
     assert.ok(data.published instanceof Date);
@@ -140,6 +152,9 @@ test('front matter handles BOM, CRLF, empty blocks, and round-trips YYYY-MM-DD d
     assert.equal(data.precise.toISOString(), '2024-01-02T10:30:00.000Z');
     assert.equal(data.note, '2024-01-02T00:00:00.000Z');
     assert.equal(data.dateStr, '2024-01-02');
+    assert.equal(data.tzDateStr, '2024-01-02 12:34:56.123 +08:00');
+    assert.equal(data.trailingDot, '2024-01-02 12:34:56.');
+    assert.equal(data.trailingSpace, '2024-01-02 12:34:56 ');
     assert.equal(data.description, 'line1\npublished: 2024-01-02T00:00:00.000Z');
     assert.deepEqual(data.tags, ['a', 'b']);
     assert.equal(data.draft, false);
@@ -450,8 +465,9 @@ function pgErrorResponse(code, message) {
 
 function parseBindMessage(body) {
     const portalEnd = body.indexOf(0);
-    const stmtEnd = portalEnd === -1 ? -1 : body.indexOf(0, portalEnd + 1);
-    if (portalEnd === -1 || stmtEnd === -1) return null;
+    if (portalEnd === -1) return null;
+    const stmtEnd = body.indexOf(0, portalEnd + 1);
+    if (stmtEnd === -1) return null;
 
     let offset = stmtEnd + 1;
     const readInt16 = () => {
@@ -472,7 +488,7 @@ function parseBindMessage(body) {
     offset += fmtCount * 2;
 
     const paramCount = readInt16();
-    if (paramCount === null || paramCount < 0) return null;
+    if (paramCount === null || paramCount < 0 || paramCount > 1024) return null;
     const boundParams = [];
     for (let i = 0; i < paramCount; i++) {
         const pLen = readInt32();
@@ -487,12 +503,11 @@ function parseBindMessage(body) {
     }
 
     const resFmtCount = readInt16();
-    if (resFmtCount === null || resFmtCount < 0 || offset + resFmtCount * 2 > body.length) return null;
+    if (resFmtCount === null || resFmtCount < 0 || resFmtCount > 1024 || offset + resFmtCount * 2 > body.length) return null;
     const resultFormats = [];
     for (let i = 0; i < resFmtCount; i++) {
-        const fmt = readInt16();
-        if (fmt === null) return null;
-        resultFormats.push(fmt);
+        resultFormats.push(body.readInt16BE(offset));
+        offset += 2;
     }
 
     return { boundParams, resultFormats };
@@ -524,8 +539,14 @@ function startMockPostgresServer(t) {
                 txStatus = 'I';
                 return pgCommandComplete('ROLLBACK');
             }
-            if (/^CREATE TABLE|^ALTER TABLE|^CREATE INDEX/i.test(normalized)) {
-                return pgCommandComplete(normalized.split(/\s+/).slice(0, 2).join(' ').toUpperCase());
+            if (/^CREATE TABLE/i.test(normalized)) {
+                return pgCommandComplete('CREATE TABLE');
+            }
+            if (/^ALTER TABLE/i.test(normalized)) {
+                return pgCommandComplete('ALTER TABLE');
+            }
+            if (/^CREATE INDEX/i.test(normalized)) {
+                return pgCommandComplete('CREATE INDEX');
             }
             if (/^SELECT COUNT\(\*\) as cnt FROM users$/i.test(normalized)) {
                 return Buffer.concat([
@@ -563,20 +584,23 @@ function startMockPostgresServer(t) {
 
         const describeForSql = (sql, kind) => {
             const normalized = sql.trim();
-            const paramMatches = normalized.match(/\$\d+/g) || [];
-            const maxParam = Math.min(
-                paramMatches.reduce((max, token) => Math.max(max, Number(token.slice(1))), 0),
-                1024,
-            );
-            const paramOids = Array.from({ length: maxParam }, () => 25);
-            const prefix = kind === 'S' ? [pgParameterDescription(paramOids)] : [];
-
             if (/^SELECT role FROM users WHERE username = \$1 FOR UPDATE$/i.test(normalized)) {
+                const prefix = kind === 'S' ? [pgParameterDescription([25])] : [];
                 return Buffer.concat([...prefix, pgRowDescription([{ name: 'role', oid: 25 }])]);
             }
             if (/^UPDATE users SET password_hash = \$1, token_version = token_version \+ 1 WHERE username = \$2 RETURNING token_version$/i.test(normalized)) {
+                const prefix = kind === 'S' ? [pgParameterDescription([25, 25])] : [];
                 return Buffer.concat([...prefix, pgRowDescription([{ name: 'token_version', oid: 23 }])]);
             }
+            if (/^DELETE FROM users WHERE username = \$1$/i.test(normalized)) {
+                const prefix = kind === 'S' ? [pgParameterDescription([25])] : [];
+                return Buffer.concat([...prefix, pgMessage('n', Buffer.alloc(0))]);
+            }
+            if (/^INSERT INTO (?:users|operation_logs)\b/i.test(normalized)) {
+                const prefix = kind === 'S' ? [pgParameterDescription([25, 25, 25, 25])] : [];
+                return Buffer.concat([...prefix, pgMessage('n', Buffer.alloc(0))]);
+            }
+            const prefix = kind === 'S' ? [pgParameterDescription([])] : [];
             return Buffer.concat([...prefix, pgMessage('n', Buffer.alloc(0))]);
         };
 
@@ -775,6 +799,7 @@ test('db pool rejects NUL bytes in config/env and supports initDatabase, paramet
 
 test('avatar multer limits reject deeply nested fields and oversized array indices while allowing normal uploads', async (t) => {
     const app = express();
+    app.disable('x-powered-by');
     const upload = multer({ storage: multer.memoryStorage(), limits: AVATAR_UPLOAD_LIMITS });
     app.post('/upload', upload.single('avatar'), (req, res) => {
         res.json({
@@ -784,7 +809,7 @@ test('avatar multer limits reject deeply nested fields and oversized array indic
             size: req.file?.size ?? 0,
         });
     });
-    app.use((err, req, res, _next) => {
+    app.use((err, _req, res, _next) => {
         res.status(400).json({ code: err?.code || 'ERROR' });
     });
 
@@ -841,12 +866,13 @@ test('avatar multer limits reject deeply nested fields and oversized array indic
 
 test('express 5, proxy-addr + ipaddr.js@2.5.0, cors, and wildcard routes work end-to-end', async (t) => {
     const app = express();
+    app.disable('x-powered-by');
     app.set('trust proxy', 'loopback');
     app.use(cors({ origin: 'https://panel.example.com', credentials: true }));
     app.use(express.json());
 
     app.get('/ip', (req, res) => {
-        res.cookie('sid', 'tok123', { httpOnly: true, sameSite: 'lax', secure: true });
+        res.cookie('pref', 'val123', { httpOnly: true, sameSite: 'lax', secure: true });
         res.json({ ip: req.ip });
     });
 
@@ -872,7 +898,7 @@ test('express 5, proxy-addr + ipaddr.js@2.5.0, cors, and wildcard routes work en
     assert.equal(ipRes.status, 200);
     assert.equal(ipRes.headers.get('access-control-allow-origin'), 'https://panel.example.com');
     const setCookie = ipRes.headers.get('set-cookie') || '';
-    assert.match(setCookie, /^sid=tok123;/);
+    assert.match(setCookie, /^pref=val123;/);
     assert.ok(setCookie.includes('HttpOnly'));
     assert.ok(setCookie.includes('Secure'));
     assert.deepEqual(await ipRes.json(), { ip: '203.0.113.9' });
@@ -884,6 +910,7 @@ test('express 5, proxy-addr + ipaddr.js@2.5.0, cors, and wildcard routes work en
     // CVE-2026-90711 guard with ipaddr.js@2.5.0: short-prefix IPv4-mapped IPv6 subnet
     // must not trust arbitrary IPv4 callers (127.0.0.1 is not inside ::ffff:10.0.0.0/104).
     const guardedApp = express();
+    guardedApp.disable('x-powered-by');
     guardedApp.set('trust proxy', '::ffff:10.0.0.0/8');
     guardedApp.get('/ip', (req, res) => res.json({ ip: req.ip }));
     const guardedServer = await new Promise((resolve) => {
