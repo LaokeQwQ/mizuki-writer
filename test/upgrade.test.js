@@ -6,15 +6,21 @@ import os from 'node:os';
 import path from 'node:path';
 
 import matter from 'gray-matter';
+import express from 'express';
+import cors from 'cors';
+import multer from 'multer';
+import pg from 'pg';
 
 import {
     AUTH_COOKIE_NAME,
+    clearAuthCookie,
     createCsrfMiddleware,
     getCookieToken,
     getRequestToken,
     isAllowedOrigin,
     isSecureCookie,
     parseCookies,
+    setAuthCookie,
 } from '../lib/auth.js';
 import { parseFrontmatter, stringifyFrontmatter } from '../lib/frontmatter.js';
 import { fetchJsonWithTimeout } from '../lib/fetch.js';
@@ -288,4 +294,114 @@ test('fetchJsonWithTimeout bounds slow response bodies, not just headers', async
     assert.deepEqual(await fetchJsonWithTimeout(`${base}/ok`), { ok: true });
     await assert.rejects(fetchJsonWithTimeout(`${base}/error`), /HTTP 502/);
     await assert.rejects(fetchJsonWithTimeout(`${base}/slow-body`, {}, 200), /超时/);
+});
+
+test('express, cors, and multer with aligned type-is handle uploads, cookies, and wildcard routes', async (t) => {
+    const app = express();
+    app.use(cors({ origin: ['https://panel.example.com'], credentials: true }));
+    app.use(express.json());
+
+    const upload = multer({ storage: multer.memoryStorage() });
+    app.post('/upload', upload.single('avatar'), (req, res) => {
+        res.json({
+            hasFile: Boolean(req.file),
+            originalname: req.file?.originalname ?? null,
+            note: req.body?.note ?? null,
+            size: req.file?.size ?? 0,
+        });
+    });
+    app.post('/cookie', (req, res) => {
+        setAuthCookie(res, req, 'tok-123');
+        res.json({ ok: true, echo: req.body?.name ?? null });
+    });
+    app.post('/logout', (req, res) => {
+        clearAuthCookie(res, req);
+        res.json({ ok: true });
+    });
+    app.get('/{*splat}', (req, res) => {
+        res.json({ splat: req.params.splat });
+    });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // Multipart upload via multer (exercises aligned type-is@2.1.0 + mime-types@3.0.2 + mime-db@1.54.0 + append-field)
+    const form = new FormData();
+    form.append('note', 'avatar-upload');
+    form.append('avatar', new Blob([Buffer.from([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'pic.png');
+    const uploadRes = await fetch(`${base}/upload`, { method: 'POST', body: form });
+    assert.equal(uploadRes.status, 200);
+    assert.deepEqual(await uploadRes.json(), {
+        hasFile: true,
+        originalname: 'pic.png',
+        note: 'avatar-upload',
+        size: 4,
+    });
+
+    // Non-multipart and malformed Content-Type headers do not crash multer/type-is
+    const nonMultipartRes = await fetch(`${base}/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+    });
+    assert.equal(nonMultipartRes.status, 200);
+    assert.deepEqual(await nonMultipartRes.json(), {
+        hasFile: false,
+        originalname: null,
+        note: null,
+        size: 0,
+    });
+
+    const malformedRes = await fetch(`${base}/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'not-a-valid-type; ???' },
+        body: 'raw',
+    });
+    assert.equal(malformedRes.status, 200);
+    assert.deepEqual(await malformedRes.json(), {
+        hasFile: false,
+        originalname: null,
+        note: null,
+        size: 0,
+    });
+
+    // CORS + JSON body + Express cookie helpers
+    const cookieRes = await fetch(`${base}/cookie`, {
+        method: 'POST',
+        headers: {
+            Origin: 'https://panel.example.com',
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'alice' }),
+    });
+    assert.equal(cookieRes.status, 200);
+    assert.equal(cookieRes.headers.get('access-control-allow-origin'), 'https://panel.example.com');
+    assert.match(cookieRes.headers.get('vary') || '', /Origin/i);
+    assert.match(cookieRes.headers.get('set-cookie') || '', new RegExp(`${AUTH_COOKIE_NAME}=tok-123`));
+    assert.deepEqual(await cookieRes.json(), { ok: true, echo: 'alice' });
+
+    const logoutRes = await fetch(`${base}/logout`, { method: 'POST' });
+    assert.equal(logoutRes.status, 200);
+    assert.match(logoutRes.headers.get('set-cookie') || '', new RegExp(`${AUTH_COOKIE_NAME}=;`));
+
+    // Express 5 wildcard route syntax
+    const spaRes = await fetch(`${base}/posts/2026/hello`);
+    assert.equal(spaRes.status, 200);
+    assert.deepEqual(await spaRes.json(), { splat: ['posts', '2026', 'hello'] });
+});
+
+test('pg keeps pg-types 2.2.0 column parser semantics', () => {
+    const dateVal = pg.types.getTypeParser(1082)('2024-01-02');
+    assert.ok(dateVal instanceof Date);
+    assert.equal(dateVal.getFullYear(), 2024);
+    assert.equal(dateVal.getMonth(), 0);
+    assert.equal(dateVal.getDate(), 2);
+
+    const numericArray = pg.types.getTypeParser(1231)('{1.5,2.25,NULL}');
+    assert.deepEqual(numericArray, [1.5, 2.25, null]);
 });
