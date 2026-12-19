@@ -453,3 +453,14 @@ test('pg keeps pg-types 2.2.0 column parser semantics', () => {
     const numericArray = pg.types.getTypeParser(1231)('{1.5,2.25,NULL}');
     assert.deepEqual(numericArray, [1.5, 2.25, null]);
 });
+
+test('pg parses bytea, timestamptz and intervals using the refreshed codecs', () => {
+    assert.deepEqual(pg.types.getTypeParser(17)('\\x0041ff'), Buffer.from([0, 65, 255]));
+    const instant = pg.types.getTypeParser(1184)('2026-12-19 08:25:57+08');
+    assert.equal(instant.toISOString(), '2026-12-19T00:25:57.000Z');
+    const interval = pg.types.getTypeParser(1186)('1 day 02:03:04.567');
+    assert.deepEqual(
+        [interval.days, interval.hours, interval.minutes, interval.seconds, interval.milliseconds],
+        [1, 2, 3, 4, 567],
+    );
+});
